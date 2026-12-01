@@ -33,3 +33,26 @@ Use typed operations, explicit state ownership, bounded queues and replaceable I
 
 Layout: `src/` domain/adapters, `tests/` fixtures, `formal/` models, `bench/` workloads, `docs/` evidence. See [spec](https://github.com/atto-lang/atto-spec) and [POC conformance](https://github.com/atto-poc/atto-poc-conformance).
 <!-- /atto-poc-roadmap-v1 -->
+
+<!-- atto-poc-implementation-v2 -->
+## Detailed implementation design (proposed)
+
+**Components:** Edge log, vertex shard actors, versioned adjacency store, incremental operator. Use explicit owners and bounded typed messages.
+
+### Algorithm and implementation order
+Start with directed edge insert/delete and degree counts; propagate changes to affected vertices; checkpoint graph revision, then implement bounded reachability recalculation.
+
+### Executable acceptance workload
+Apply 1000 seeded updates and compare every checkpoint with full batch graph computation; test duplicates, self-loops and deleted vertices.
+
+### Formal obligations
+Incremental result equals batch graph at same revision; monotonic revisions and bounded queues. Record model scope, assumptions and counterexamples; model-only evidence is not guest evidence.
+
+### Performance experiment
+Updates/sec, affected vertices/update, retained graph memory. Pin workload and source/compiler SHAs; record actual runner, allocation and peak memory.
+
+### Delivery gates
+1. Deterministic Atto fixture and independent oracle with negative cases.
+2. Real guest integration, bounded-resource and interruption tests.
+3. Formal checks and applicable backend parity; AOT and zero-guest-GC require measured evidence. Zero-step CI is NOT_EXECUTED.
+<!-- /atto-poc-implementation-v2 -->
