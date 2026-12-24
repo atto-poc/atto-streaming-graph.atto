@@ -1,7 +1,7 @@
-// Modernized to AttoLang canonical grammar (atto-spec 2026-12-22) + playground idioms.
-// Target: eventually compile+run; not yet compiler-verified.
-// Incremental reachability: adding an edge updates the reachable set, and the
-// result must equal a batch recomputation from the full edge log.
+// Incremental reachability: adding an edge updates the reachable set, and
+// the result must equal a batch recomputation from the full edge log.
+// Reachability is transitive (breadth-first over the edge log), not just
+// direct neighbours, and cycles terminate via a visited set.
 define class Graph as
   mut Array<int> from = [];
   mut Array<int> to = [];
@@ -15,12 +15,47 @@ define class Graph as
 
   pub fnc recompute(int start): void {
     self.reachable = [];
+    let int bound = start;
     let int i = 0;
     while i < self.from.size do
-      if self.from.get(i) == start do self.reachable.push(self.to.get(i)); fi
+      if self.from.get(i) > bound do bound = self.from.get(i); fi
+      if self.to.get(i) > bound do bound = self.to.get(i); fi
       i = i + 1;
     done
+    let Array<int> visited = [];
+    let int v = 0;
+    while v <= bound do
+      visited.push(0);
+      v = v + 1;
+    done
+    let Array<int> queue = [];
+    queue.push(start);
+    visited.set(start, 1);
+    let int head = 0;
+    while head < queue.size do
+      val int node = queue.get(head);
+      head = head + 1;
+      let int e = 0;
+      while e < self.from.size do
+        if self.from.get(e) == node && visited.get(self.to.get(e)) == 0 do
+          visited.set(self.to.get(e), 1);
+          queue.push(self.to.get(e));
+          self.reachable.push(self.to.get(e));
+        fi
+        e = e + 1;
+      done
+    done
     return;
+  }
+
+  pub fnc has_path(int start, int target): bool {
+    self.recompute(start);
+    let int i = 0;
+    while i < self.reachable.size do
+      if self.reachable.get(i) == target do return true; fi
+      i = i + 1;
+    done
+    return false;
   }
 end
 
@@ -34,11 +69,19 @@ fnc exercise(): void {
   g.add_edge(0, 2);
   g.add_edge(1, 3);
   g.recompute(0);
-  check(g.reachable.size == 2, "batch oracle finds both direct neighbours");
-  check(g.reachable.get(0) == 1 && g.reachable.get(1) == 2, "edge log order preserved");
+  check(g.reachable.size == 3, "transitive reachability finds all three nodes");
+  check(g.reachable.get(0) == 1 && g.reachable.get(1) == 2 && g.reachable.get(2) == 3, "breadth-first discovery order");
+  check(g.has_path(0, 3), "path through an intermediate node");
+  check(!g.has_path(3, 0), "reachability is directed");
   g.add_edge(0, 4);
   g.recompute(0);
-  check(g.reachable.size == 3, "incremental update equals batch recomputation");
+  check(g.reachable.size == 4, "incremental update equals batch recomputation");
+  // Cycles and self-loops terminate and do not duplicate nodes.
+  g.add_edge(3, 0);
+  g.add_edge(1, 1);
+  g.recompute(0);
+  check(g.reachable.size == 4, "cycle does not duplicate reachable nodes");
+  check(g.has_path(3, 4), "cycle reaches the new branch");
 }
 
 pub fnc main(): void {
