@@ -1,0 +1,66 @@
+// evidence.atto — status ledger for the streaming graph PoC.
+// Design fixture: an .atto-shaped record of what is planned vs executed,
+// per the README acceptance rules. Zero-step CI is NOT_EXECUTED; this file
+// is intent and tracking, not proof.
+//
+// Status vocabulary (README): planned | implemented | executed |
+// host-only | unsupported | NOT_EXECUTED.
+
+define enum EvidenceStatus as
+  Planned
+  Implemented
+  Executed
+  HostOnly
+  Unsupported
+  NotExecuted
+end
+
+define class EvidenceItem as
+  mut string subject = "";
+  mut EvidenceStatus status = EvidenceStatus.Planned;
+
+  constructor(string subject, EvidenceStatus state) {
+    set self.subject <- subject;
+    set self.status <- state;
+  }
+end
+
+pub fnc ledger(): Array<EvidenceItem> {
+  let mut Array<EvidenceItem> items = new Array<EvidenceItem>();
+  items.add(new EvidenceItem("domain model (src/graph_domain.atto)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("operator actors + supervisor (src/operators.atto)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("bounded channels + backpressure ledger (src/adapters.atto)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("entry point demo (src/main.atto)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("scenario fixture (tests/scenarios/)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("formal obligations I1-I5 (formal/)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("1000-update pinned workload (bench/)", EvidenceStatus.Implemented));
+  items.add(new EvidenceItem("guest execution + runner receipts", EvidenceStatus.NotExecuted));
+  items.add(new EvidenceItem("p50/p95/p99 latency on pinned workloads", EvidenceStatus.NotExecuted));
+  items.add(new EvidenceItem("Forge / SMT discharge of I1-I3", EvidenceStatus.Planned));
+  items.add(new EvidenceItem("persistence + interruption recovery", EvidenceStatus.Planned));
+  return items;
+}
+
+pub fnc main(): int {
+  let Array<EvidenceItem> items = ledger();
+  if items.size < 11 do
+    throw! new Error("ledger size");
+  fi
+  // Every item is at least Planned; nothing claims Executed without a run.
+  let int i = 0;
+  while i < items.size; do
+    let EvidenceItem item = items.get(i);
+    do match<void> item.status over
+      on EvidenceStatus.Executed -> {
+        // Requires a runner receipt; none recorded yet for this PoC.
+        throw! new Error("Executed claimed without receipt: " + item.subject);
+      }
+      on EvidenceStatus.NotExecuted -> {
+        // Allowed: honest zero-step marker.
+      }
+    end
+    set i <- i + 1;
+  done
+  stdio.stdout.println("PASS evidence-ledger");
+  return 0;
+}

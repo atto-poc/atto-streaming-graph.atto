@@ -1,0 +1,234 @@
+// Atto PoC: streaming graph processing — domain model.
+// Design fixture, verified-example dialect plus preview syntax (define
+// actor/supervisor, channels, suspends, task/await, classes, enums, match).
+// Compiler support pending; code need not compile yet but must be coherent.
+//
+// Subject: edge/event ingestion -> versioned adjacency -> incremental
+// degree + bounded reachability, with a batch snapshot oracle. This file is
+// the pure domain: typed operations, explicit state ownership, no I/O.
+
+define enum EdgeOp as
+  Insert
+  Delete
+end
+
+// A directed edge. Self-loops are legal (src == dst); the oracle and the
+// incremental operator must agree on how they are counted.
+define class Edge as
+  mut int src = 0;
+  mut int dst = 0;
+
+  constructor(int source, int target) {
+    set self.src <- source;
+    set self.dst <- target;
+  }
+
+  // Deterministic composite key for log deduplication. Domain pins vertex
+  // ids below 1_000_000 so this injection is injective.
+  pub fnc key(): int {
+    return self.src * 1000000 + self.dst;
+  }
+
+  pub fnc is_self_loop(): boolean {
+    return self.src == self.dst;
+  }
+
+  pub fnc same_as(Edge other): boolean {
+    return self.src == other.src && self.dst == other.dst;
+  }
+end
+
+// One update event on the edge log. Revisions are strictly monotonic; a
+// replayed event carries the revision it was first applied at so duplicate
+// delivery is idempotent (last-revision-wins, never re-apply).
+define class EdgeUpdate as
+  mut Edge edge = new Edge(0, 0);
+  mut EdgeOp op = EdgeOp.Insert;
+  mut int revision = 0;
+
+  constructor(Edge e, EdgeOp operation, int rev) {
+    set self.edge <- e;
+    set self.op <- operation;
+    set self.revision <- rev;
+  }
+
+  pub fnc vertex(): int {
+    return self.edge.src;
+  }
+end
+
+// Versioned adjacency store: the incremental operator's authoritative state.
+// For each vertex it keeps the live out-edges and the revision each edge was
+// applied at. Re-applying a revision is a no-op, which is what makes the
+// edge log replayable after interruption.
+define class Adjacency as
+  // Parallel arrays: vertex id -> live target list (dense shard storage).
+  mut Array<int> vertex_ids = new Array<int>();
+  mut Array<Array<int>> targets = new Array<Array<Array<int>>>();
+  // Revision watermark per vertex: everything <= watermark already applied.
+  mut Array<int> watermarks = new Array<int>();
+  mut int applied_revisions = 0;
+
+  fnc slot(int v): int {
+    let int i = 0;
+    while i < self.vertex_ids.size; do
+      if self.vertex_ids.get(i) == v; do
+        return i;
+      fi
+      set i <- i + 1;
+    done
+    // Unknown vertex: allocate an empty live edge list.
+    self.vertex_ids.add(v);
+    self.targets.add(new Array<int>());
+    self.watermarks.add(0);
+    return self.vertex_ids.size - 1;
+  }
+
+  // Returns true when the update changed state, false when it was a no-op
+  // (duplicate revision, or delete of an edge that is not live).
+  pub fnc apply(EdgeUpdate u): boolean {
+    let int slot = self.slot(u.vertex());
+    if u.revision <= self.watermarks.get(slot); do
+      return false; // Replay: already folded in at or before this revision.
+    fi
+    self.watermarks.set(slot, u.revision);
+    set self.applied_revisions <- self.applied_revisions + 1;
+
+    let int target = u.edge.dst;
+    let mut Array<int> live = self.targets.get(slot);
+    let int found = -1;
+    let int i = 0;
+    while i < live.size; do
+      if live.get(i) == target; do
+        set found <- i;
+      fi
+      set i <- i + 1;
+    done
+
+    do match<void> u.op over
+      on EdgeOp.Insert -> {
+        if found < 0 do
+          live.add(target);
+        fi
+      }
+      on EdgeOp.Delete -> {
+        if found >= 0 do
+          // Swap-remove keeps shard storage dense; order is irrelevant here
+          // because degree and reachability are order-independent.
+          live.set(found, live.get(live.size - 1));
+          live.remove(live.size - 1);
+        fi
+      }
+    end
+    return true;
+  }
+
+  pub fnc degree(int v): int {
+    let int slot = self.slot(v);
+    return self.targets.get(slot).size;
+  }
+
+  pub fnc out_neighbors(int v): Array<int> {
+    return self.targets.get(self.slot(v));
+  }
+
+  pub fnc live_edges(): int {
+    let int total = 0;
+    let int i = 0;
+    while i < self.targets.size; do
+      set total <- total + self.targets.get(i).size;
+      set i <- i + 1;
+    done
+    return total;
+  }
+end
+
+// Batch snapshot oracle: recomputes degrees (and bounded reachability) from
+// the full log, ignoring revisions. The incremental result must equal this at
+// every checkpoint — the core acceptance obligation of the PoC.
+define class BatchOracle as
+  fnc live_set(Array<EdgeUpdate> log): Array<Edge> {
+    // Fold the log with insert/delete semantics, then dedupe (set semantics
+    // for edges: the last operation on an edge wins, in log order).
+    let mut Array<Edge> result = new Array<Edge>();
+    let int i = 0;
+    while i < log.size; do
+      let Edge e = log.get(i).edge;
+      let int pos = -1;
+      let int j = 0;
+      while j < result.size; do
+        if result.get(j).same_as(e); do
+          set pos <- j;
+        fi
+        set j <- j + 1;
+      done
+      if log.get(i).op eq EdgeOp.Delete do
+        if pos >= 0 do
+          result.set(pos, result.get(result.size - 1));
+          result.remove(result.size - 1);
+        fi
+      else
+        if pos < 0 do
+          result.add(e);
+        fi
+      fi
+      set i <- i + 1;
+    done
+    return result;
+  }
+
+  pub fnc degree(Array<EdgeUpdate> log, int v): int {
+    // Self-loops count once per live edge; deletes cancel inserts.
+    let Array<Edge> live = self.live_set(log);
+    let int count = 0;
+    let int i = 0;
+    while i < live.size; do
+      if live.get(i).src == v do
+        set count <- count + 1;
+      fi
+      set i <- i + 1;
+    done
+    return count;
+  }
+
+  // Bounded reachability: BFS from `root` truncated at `hops`. Both the
+  // oracle and the incremental operator use the same bound so results stay
+  // comparable when the graph is deep.
+  pub fnc reach_within(Array<EdgeUpdate> log, int root, int hops): Array<int> {
+    let mut Array<int> visited = new Array<int>();
+    let mut Array<int> frontier = new Array<int>();
+    frontier.add(root);
+    visited.add(root);
+    let int depth = 0;
+    while depth < hops do
+      let mut Array<int> next = new Array<int>();
+      let int k = 0;
+      while k < frontier.size; do
+        let int v = frontier.get(k);
+        let int j = 0;
+        while j < log.size; do
+          let Edge e = log.get(j).edge;
+          if e.src == v && log.get(j).op eq EdgeOp.Insert do
+            let bool seen = false;
+            let int m = 0;
+            while m < visited.size; do
+              if visited.get(m) == e.dst do
+                set seen <- true;
+              fi
+              set m <- m + 1;
+            done
+            if !seen do
+              visited.add(e.dst);
+              next.add(e.dst);
+            fi
+          fi
+          set j <- j + 1;
+        done
+        set k <- k + 1;
+      done
+      set frontier <- next;
+      set depth <- depth + 1;
+    done
+    return visited;
+  }
+end

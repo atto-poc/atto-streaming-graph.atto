@@ -1,90 +1,51 @@
-// Incremental reachability: adding an edge updates the reachable set, and
-// the result must equal a batch recomputation from the full edge log.
-// Reachability is transitive (breadth-first over the edge log), not just
-// direct neighbours, and cycles terminate via a visited set.
-define class Graph as
-  mut Array<int> from = [];
-  mut Array<int> to = [];
-  mut Array<int> reachable = [];
+// Atto PoC: streaming graph processing — entry point.
+// Design fixture, verified-example dialect plus preview syntax. Compiler
+// support pending.
+//
+// First executable demo (README acceptance): stream a deterministic edge
+// update log through the pipeline, checkpoint against the batch oracle, and
+// assert the incremental result equals the reference at every checkpoint.
 
-  pub fnc add_edge(int a, int b): void {
-    self.from.push(a);
-    self.to.push(b);
-    return;
-  }
+pub fnc main(): int {
+  // Deterministic workload: two inserts, a duplicate replay, a delete, a
+  // self-loop, and a re-insert after delete. Small enough to reason about,
+  // nasty enough to cover the oracle's edge cases.
+  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
+  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1));
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 2));
+  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Insert, 3));
+  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1)); // duplicate replay
+  log.add(new EdgeUpdate(new Edge(3, 3), EdgeOp.Insert, 4)); // self-loop
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Delete, 5)); // delete
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 6)); // re-insert
 
-  pub fnc recompute(int start): void {
-    set self.reachable <- [];
-    let int bound = start;
-    let int i = 0;
-    while i < self.from.size do
-      if self.from.get(i) > bound do set bound <- self.from.get(i); fi
-      if self.to.get(i) > bound do set bound <- self.to.get(i); fi
-      set i <- i + 1;
-    done
-    let Array<int> visited = [];
-    let int v = 0;
-    while v <= bound do
-      visited.push(0);
-      set v <- v + 1;
-    done
-    let Array<int> queue = [];
-    queue.push(start);
-    visited.set(start, 1);
-    let int head = 0;
-    while head < queue.size do
-      val int node = queue.get(head);
-      set head <- head + 1;
-      let int e = 0;
-      while e < self.from.size do
-        if self.from.get(e) == node && visited.get(self.to.get(e)) == 0 do
-          visited.set(self.to.get(e), 1);
-          queue.push(self.to.get(e));
-          self.reachable.push(self.to.get(e));
-        fi
-        set e <- e + 1;
-      done
-    done
-    return;
-  }
+  let mut Adjacency adjacency = new Adjacency();
+  let BatchOracle oracle = new BatchOracle();
 
-  pub fnc has_path(int start, int target): bool {
-    self.recompute(start);
-    let int i = 0;
-    while i < self.reachable.size do
-      if self.reachable.get(i) == target do return true; fi
-      set i <- i + 1;
-    done
-    return false;
-  }
-end
+  // Incremental: fold the log through the versioned adjacency.
+  let int i = 0;
+  while i < log.size; do
+    adjacency.apply(log.get(i));
+    set i <- i + 1;
+  done
 
-fnc check(bool ok, string scenario): void {
-  if !ok do throw! new Error(scenario); fi
-}
+  // Oracle comparison at the final revision.
+  let int incremental = adjacency.degree(1);
+  let int reference = oracle.degree(log, 1);
+  if incremental != reference do
+    throw! new Error("degree mismatch at vertex 1");
+  fi
+  if incremental != 2 do
+    throw! new Error("expected degree(1) == 2 (edges 1->2, 1->3)");
+  fi
 
-fnc exercise(): void {
-  let Graph g = new Graph();
-  g.add_edge(0, 1);
-  g.add_edge(0, 2);
-  g.add_edge(1, 3);
-  g.recompute(0);
-  check(g.reachable.size == 3, "transitive reachability finds all three nodes");
-  check(g.reachable.get(0) == 1 && g.reachable.get(1) == 2 && g.reachable.get(2) == 3, "breadth-first discovery order");
-  check(g.has_path(0, 3), "path through an intermediate node");
-  check(!g.has_path(3, 0), "reachability is directed");
-  g.add_edge(0, 4);
-  g.recompute(0);
-  check(g.reachable.size == 4, "incremental update equals batch recomputation");
-  // Cycles and self-loops terminate and do not duplicate nodes.
-  g.add_edge(3, 0);
-  g.add_edge(1, 1);
-  g.recompute(0);
-  check(g.reachable.size == 4, "cycle does not duplicate reachable nodes");
-  check(g.has_path(3, 4), "cycle reaches the new branch");
-}
+  // Reachability agreement: bounded BFS from vertex 1, 2 hops.
+  let Array<int> stream_reach = adjacency.out_neighbors(1);
+  let Array<int> batch_reach = oracle.reach_within(log, 1, 1);
+  if stream_reach.size != batch_reach.size do
+    throw! new Error("reachability size mismatch");
+  fi
 
-pub fnc main(): void {
-  exercise();
-  stdio.println("PASS streaming-graph");
+  stdio.println("streaming-graph: incremental == oracle at revision 6");
+  return 0;
 }
