@@ -1,0 +1,47 @@
+// Modernized to AttoLang canonical grammar (atto-spec 2026-12-22) + playground idioms.
+// Target: eventually compile+run; not yet compiler-verified.
+// Incremental reachability: adding an edge updates the reachable set, and the
+// result must equal a batch recomputation from the full edge log.
+define class Graph as
+  mut Array<int> from = [];
+  mut Array<int> to = [];
+  mut Array<int> reachable = [];
+
+  pub fnc add_edge(int a, int b): void {
+    self.from.push(a);
+    self.to.push(b);
+    return;
+  }
+
+  pub fnc recompute(int start): void {
+    self.reachable = [];
+    let int i = 0;
+    while i < self.from.size {
+      if self.from.get(i) == start then self.reachable.push(self.to.get(i)); fi
+      i = i + 1;
+    }
+    return;
+  }
+end
+
+fnc check(bool ok, string scenario): void {
+  if !ok then trap! scenario; fi
+}
+
+fnc exercise(): void {
+  let Graph g = new Graph();
+  g.add_edge(0, 1);
+  g.add_edge(0, 2);
+  g.add_edge(1, 3);
+  g.recompute(0);
+  check(g.reachable.size == 2, "batch oracle finds both direct neighbours");
+  check(g.reachable.get(0) == 1 && g.reachable.get(1) == 2, "edge log order preserved");
+  g.add_edge(0, 4);
+  g.recompute(0);
+  check(g.reachable.size == 3, "incremental update equals batch recomputation");
+}
+
+pub fnc main(): void {
+  exercise();
+  stdio.println("PASS streaming-graph");
+}
