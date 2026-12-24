@@ -14,19 +14,19 @@ define class Graph as
   }
 
   pub fnc recompute(int start): void {
-    self.reachable = [];
+    set self.reachable <- [];
     let int bound = start;
     let int i = 0;
     while i < self.from.size do
-      if self.from.get(i) > bound do bound = self.from.get(i); fi
-      if self.to.get(i) > bound do bound = self.to.get(i); fi
-      i = i + 1;
+      if self.from.get(i) > bound do set bound <- self.from.get(i); fi
+      if self.to.get(i) > bound do set bound <- self.to.get(i); fi
+      set i <- i + 1;
     done
     let Array<int> visited = [];
     let int v = 0;
     while v <= bound do
       visited.push(0);
-      v = v + 1;
+      set v <- v + 1;
     done
     let Array<int> queue = [];
     queue.push(start);
@@ -34,7 +34,7 @@ define class Graph as
     let int head = 0;
     while head < queue.size do
       val int node = queue.get(head);
-      head = head + 1;
+      set head <- head + 1;
       let int e = 0;
       while e < self.from.size do
         if self.from.get(e) == node && visited.get(self.to.get(e)) == 0 do
@@ -42,7 +42,7 @@ define class Graph as
           queue.push(self.to.get(e));
           self.reachable.push(self.to.get(e));
         fi
-        e = e + 1;
+        set e <- e + 1;
       done
     done
     return;
@@ -53,7 +53,7 @@ define class Graph as
     let int i = 0;
     while i < self.reachable.size do
       if self.reachable.get(i) == target do return true; fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return false;
   }
