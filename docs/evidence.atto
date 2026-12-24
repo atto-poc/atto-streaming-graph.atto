@@ -20,8 +20,8 @@ define class EvidenceItem as
   mut EvidenceStatus status = EvidenceStatus.Planned;
 
   constructor(string subject, EvidenceStatus state) {
-    self.subject = subject;
-    self.status = state;
+    set self.subject <- subject;
+    set self.status <- state;
   }
 end
 
@@ -44,22 +44,22 @@ pub fnc ledger(): Array<EvidenceItem> {
 pub fnc main(): int {
   let Array<EvidenceItem> items = ledger();
   if items.size < 11 do
-    rt fail("ledger size");
+    throw! new Error("ledger size");
   fi
   // Every item is at least Planned; nothing claims Executed without a run.
   let int i = 0;
   while i < items.size; do
     let EvidenceItem item = items.get(i);
-    match item.status over
+    do match<void> item.status over
       on EvidenceStatus.Executed -> {
         // Requires a runner receipt; none recorded yet for this PoC.
-        rt fail("Executed claimed without receipt: " + item.subject);
+        throw! new Error("Executed claimed without receipt: " + item.subject);
       }
       on EvidenceStatus.NotExecuted -> {
         // Allowed: honest zero-step marker.
       }
     end
-    i = i + 1;
+    set i <- i + 1;
   done
   stdio.stdout.println("PASS evidence-ledger");
   return 0;

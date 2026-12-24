@@ -19,8 +19,8 @@ define class Edge as
   mut int dst = 0;
 
   constructor(int source, int target) {
-    self.src = source;
-    self.dst = target;
+    set self.src <- source;
+    set self.dst <- target;
   }
 
   // Deterministic composite key for log deduplication. Domain pins vertex
@@ -47,9 +47,9 @@ define class EdgeUpdate as
   mut int revision = 0;
 
   constructor(Edge e, EdgeOp operation, int rev) {
-    self.edge = e;
-    self.op = operation;
-    self.revision = rev;
+    set self.edge <- e;
+    set self.op <- operation;
+    set self.revision <- rev;
   }
 
   pub fnc vertex(): int {
@@ -75,7 +75,7 @@ define class Adjacency as
       if self.vertex_ids.get(i) == v; do
         return i;
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     // Unknown vertex: allocate an empty live edge list.
     self.vertex_ids.add(v);
@@ -92,7 +92,7 @@ define class Adjacency as
       return false; // Replay: already folded in at or before this revision.
     fi
     self.watermarks.set(slot, u.revision);
-    self.applied_revisions = self.applied_revisions + 1;
+    set self.applied_revisions <- self.applied_revisions + 1;
 
     let int target = u.edge.dst;
     let mut Array<int> live = self.targets.get(slot);
@@ -100,12 +100,12 @@ define class Adjacency as
     let int i = 0;
     while i < live.size; do
       if live.get(i) == target; do
-        found = i;
+        set found <- i;
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
 
-    match u.op over
+    do match<void> u.op over
       on EdgeOp.Insert -> {
         if found < 0 do
           live.add(target);
@@ -136,8 +136,8 @@ define class Adjacency as
     let int total = 0;
     let int i = 0;
     while i < self.targets.size; do
-      total = total + self.targets.get(i).size;
-      i = i + 1;
+      set total <- total + self.targets.get(i).size;
+      set i <- i + 1;
     done
     return total;
   }
@@ -158,11 +158,11 @@ define class BatchOracle as
       let int j = 0;
       while j < result.size; do
         if result.get(j).same_as(e); do
-          pos = j;
+          set pos <- j;
         fi
-        j = j + 1;
+        set j <- j + 1;
       done
-      if log.get(i).op eq EdgeOp.Delete then
+      if log.get(i).op eq EdgeOp.Delete do
         if pos >= 0 do
           result.set(pos, result.get(result.size - 1));
           result.remove(result.size - 1);
@@ -172,7 +172,7 @@ define class BatchOracle as
           result.add(e);
         fi
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return result;
   }
@@ -184,9 +184,9 @@ define class BatchOracle as
     let int i = 0;
     while i < live.size; do
       if live.get(i).src == v do
-        count = count + 1;
+        set count <- count + 1;
       fi
-      i = i + 1;
+      set i <- i + 1;
     done
     return count;
   }
@@ -208,26 +208,26 @@ define class BatchOracle as
         let int j = 0;
         while j < log.size; do
           let Edge e = log.get(j).edge;
-          if e.src == v && log.get(j).op eq EdgeOp.Insert then
+          if e.src == v && log.get(j).op eq EdgeOp.Insert do
             let bool seen = false;
             let int m = 0;
             while m < visited.size; do
               if visited.get(m) == e.dst do
-                seen = true;
+                set seen <- true;
               fi
-              m = m + 1;
+              set m <- m + 1;
             done
             if !seen do
               visited.add(e.dst);
               next.add(e.dst);
             fi
           fi
-          j = j + 1;
+          set j <- j + 1;
         done
-        k = k + 1;
+        set k <- k + 1;
       done
-      frontier = next;
-      depth = depth + 1;
+      set frontier <- next;
+      set depth <- depth + 1;
     done
     return visited;
   }

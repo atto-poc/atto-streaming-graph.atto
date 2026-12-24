@@ -27,7 +27,7 @@ pub fnc i1_incremental_equals_batch(
     if adjacency.degree(vertices.get(i)) != oracle.degree(prefix, vertices.get(i)); do
       return false;
     fi
-    i = i + 1;
+    set i <- i + 1;
   done
   return true;
 }
@@ -40,8 +40,8 @@ pub fnc i2_monotonic_revisions(Array<EdgeUpdate> log): boolean {
     if log.get(i).revision < last do
       return false;
     fi
-    last = log.get(i).revision;
-    i = i + 1;
+    set last <- log.get(i).revision;
+    set i <- i + 1;
   done
   return true;
 }
@@ -60,7 +60,7 @@ pub fnc i3_replay_idempotent(
     if i < checkpoint do
       twice.apply(prefix.get(i)); // replay at already-applied revision
     fi
-    i = i + 1;
+    set i <- i + 1;
   done
   return once.live_edges() == twice.live_edges();
 }
@@ -87,13 +87,13 @@ pub fnc main(): int {
   log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Delete, 3));
 
   if !i2_monotonic_revisions(log) do
-    rt fail("I2 monotonic revisions");
+    throw! new Error("I2 monotonic revisions");
   fi
   if !i3_replay_idempotent(log, 2) do
-    rt fail("I3 replay idempotence");
+    throw! new Error("I3 replay idempotence");
   fi
   if !i5_delete_algebra() do
-    rt fail("I5 delete algebra");
+    throw! new Error("I5 delete algebra");
   fi
 
   let mut Adjacency adjacency = new Adjacency();
@@ -101,14 +101,14 @@ pub fnc main(): int {
   let int i = 0;
   while i < log.size; do
     adjacency.apply(log.get(i));
-    i = i + 1;
+    set i <- i + 1;
   done
   let Array<int> vertices = new Array<int>();
   vertices.add(1);
   vertices.add(2);
   vertices.add(3);
   if !i1_incremental_equals_batch(adjacency, oracle, log, vertices) do
-    rt fail("I1 incremental equals batch");
+    throw! new Error("I1 incremental equals batch");
   fi
 
   stdio.stdout.println("PASS formal-invariants");

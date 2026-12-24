@@ -15,11 +15,11 @@ fnc fold(Array<EdgeUpdate> log, mut Adjacency adjacency): int {
   while i < log.size; do
     let EdgeUpdate u = log.get(i);
     if u.revision <= revision do
-      rt fail("non-monotonic revision in log");
+      throw! new Error("non-monotonic revision in log");
     fi
-    revision = u.revision;
+    set revision <- u.revision;
     adjacency.apply(u);
-    i = i + 1;
+    set i <- i + 1;
   done
   return revision;
 }
@@ -39,26 +39,26 @@ fnc main(): void {
 
   let int revision = fold(log, adjacency);
   if revision != 6 do
-    rt fail("final revision");
+    throw! new Error("final revision");
   fi
 
   // Obligation 1: incremental == batch at every vertex of interest.
   if adjacency.degree(1) != oracle.degree(log, 1); do
-    rt fail("degree(1) incremental vs oracle");
+    throw! new Error("degree(1) incremental vs oracle");
   fi
   if adjacency.degree(2) != oracle.degree(log, 2); do
-    rt fail("degree(2) incremental vs oracle");
+    throw! new Error("degree(2) incremental vs oracle");
   fi
   if adjacency.degree(3) != oracle.degree(log, 3); do
-    rt fail("degree(3) incremental vs oracle");
+    throw! new Error("degree(3) incremental vs oracle");
   fi
 
   // Obligation 2: duplicates collapsed — degree(1) is edges {1->2, 1->3}.
   if adjacency.degree(1) != 2 do
-    rt fail("degree(1) == 2 after duplicate + delete + re-insert");
+    throw! new Error("degree(1) == 2 after duplicate + delete + re-insert");
   fi
   if adjacency.live_edges() != 3 do
-    rt fail("live edge count == 3 (1->2, 2->3, 3->3 self-loop)");
+    throw! new Error("live edge count == 3 (1->2, 2->3, 3->3 self-loop)");
   fi
 
   // Obligation 3: idempotent re-application — replaying the whole log at
@@ -67,23 +67,23 @@ fnc main(): void {
   let int i = 0;
   while i < log.size; do
     adjacency.apply(log.get(i));
-    i = i + 1;
+    set i <- i + 1;
   done
   if adjacency.live_edges() != before do
-    rt fail("replay idempotence");
+    throw! new Error("replay idempotence");
   fi
 
   // Obligation 4: delete of an absent edge is a no-op.
   let mut Adjacency fresh = new Adjacency();
   fresh.apply(new EdgeUpdate(new Edge(9, 9), EdgeOp.Delete, 1));
   if fresh.degree(9) != 0 do
-    rt fail("delete of absent edge");
+    throw! new Error("delete of absent edge");
   fi
 
   // Bounded reachability agreement (1 hop from vertex 1).
   let Array<int> batch = oracle.reach_within(log, 1, 1);
   if batch.size != 2 do
-    rt fail("reach(1, 1 hop) == {1, 2}");
+    throw! new Error("reach(1, 1 hop) == {1, 2}");
   fi
 
   stdio.stdout.println("PASS streaming-graph-fixture");

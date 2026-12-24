@@ -11,7 +11,7 @@ define class Lcg as
   mut int state = 20261223;
 
   pub fnc next(): int {
-    self.state = (self.state * 1103515245 + 12345) % 2147483647;
+    set self.state <- (self.state * 1103515245 + 12345) % 2147483647;
     return self.state;
   }
 
@@ -31,10 +31,10 @@ pub fnc seeded_log(int updates): Array<EdgeUpdate> {
     let int dst = rng.below(50);
     let EdgeOp op = EdgeOp.Insert;
     if rng.below(4) == 0 do
-      op = EdgeOp.Delete;             // ~25% deletes
+      set op <- EdgeOp.Delete;             // ~25% deletes
     fi
     log.add(new EdgeUpdate(new Edge(src, dst), op, i));
-    i = i + 1;
+    set i <- i + 1;
   done
   return log;
 }
@@ -50,14 +50,14 @@ pub fnc affected_vertices(Array<EdgeUpdate> log): int {
     let int j = 0;
     while j < touched.size; do
       if touched.get(j) == v do
-        seen = true;
+        set seen <- true;
       fi
-      j = j + 1;
+      set j <- j + 1;
     done
     if !seen do
       touched.add(v);
     fi
-    i = i + 1;
+    set i <- i + 1;
   done
   return touched.size;
 }
@@ -68,7 +68,7 @@ pub fnc affected_vertices(Array<EdgeUpdate> log): int {
 pub fnc main(): int {
   let Array<EdgeUpdate> log = seeded_log(1000);
   if log.size != 1000 do
-    rt fail("workload size");
+    throw! new Error("workload size");
   fi
 
   let mut Adjacency adjacency = new Adjacency();
@@ -77,14 +77,14 @@ pub fnc main(): int {
   let int i = 0;
   while i < log.size; do
     adjacency.apply(log.get(i));
-    i = i + 1;
+    set i <- i + 1;
   done
 
   // Final-revision parity on the full workload.
   let int live = adjacency.live_edges();
   let int batch_live = oracle.live_set(log).size;
   if live != batch_live do
-    rt fail("1000-update parity: incremental vs batch live edges");
+    throw! new Error("1000-update parity: incremental vs batch live edges");
   fi
 
   let int touched = affected_vertices(log);
