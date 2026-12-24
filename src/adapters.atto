@@ -1,0 +1,107 @@
+// Atto PoC: streaming graph processing — adapters, channels, backpressure.
+// Design fixture, preview syntax (suspends, task/await, Channel<T>, deadline
+// accounting). Compiler support pending.
+//
+// Subject: the edges of the system. A SourceAdapter pushes EdgeUpdates into a
+// bounded channel; the pipeline consumes them; a SinkAdapter drains results.
+// Backpressure is structural: bounded capacity means a slow consumer suspends
+// the producer's task instead of growing an unbounded queue. Deadline
+// accounting records how long producers ever suspended, as a measurable
+// backpressure signal rather than a wall-clock assertion.
+
+// Bounded ingress queue in front of the edge log. Capacity is deliberately
+// small (4) so the fixture exercises suspension: a producer that runs ahead
+// parks on writech until the log actor drains.
+pub fnc ingress_channel(): Channel<EdgeUpdate> {
+  return Channel<EdgeUpdate>.bounded(4);
+}
+
+// Delta events (which vertex's degree changed) flow shard -> operator over
+// a bounded channel of the same discipline.
+pub fnc delta_channel(): Channel<int> {
+  return Channel<int>.bounded(8);
+}
+
+// Backpressure accounting: every time the pipeline records a suspension it
+// bumps these counters. They are pure state — the harness inspects them.
+define class BackpressureLedger as
+  mut int producer_suspensions = 0;
+  mut int consumer_suspensions = 0;
+  mut int queue_high_watermark = 0;
+
+  pub fnc note_producer_park(): void {
+    self.producer_suspensions = self.producer_suspensions + 1;
+    return;
+  }
+
+  pub fnc note_consumer_park(): void {
+    self.consumer_suspensions = self.consumer_suspensions + 1;
+    return;
+  }
+
+  pub fnc note_queue_depth(int depth): void {
+    if depth > self.queue_high_watermark do
+      self.queue_high_watermark = depth;
+    fi
+    return;
+  }
+end
+
+// Deadline accounting for a checkpoint: the pipeline is allowed a budget of
+// logical ticks; a producer that parks more than `budget` times within one
+// checkpoint window misses its deadline. Logical (not wall) ticks keep the
+// fixture deterministic across hosts.
+define class DeadlineBudget as
+  mut int budget = 10;
+  mut int spent = 0;
+
+  pub fnc charge(int amount): boolean {
+    self.spent = self.spent + amount;
+    return self.spent <= self.budget;
+  }
+
+  pub fnc missed(): boolean {
+    return self.spent > self.budget;
+  }
+
+  pub fnc reset(): void {
+    self.spent = 0;
+    return;
+  }
+end
+
+// SourceAdapter: replays a deterministic log through the bounded ingress
+// channel. Each park on the channel charges the deadline budget, so an
+// overloaded pipeline shows up as a missed deadline instead of a hang.
+pub suspends fnc source_replay(
+  Array<EdgeUpdate> log,
+  Channel<EdgeUpdate> ingress,
+  borrow mut DeadlineBudget budget,
+  borrow mut BackpressureLedger ledger
+): void {
+  let int i = 0;
+  while i < log.size; do
+    writech ingress, log.get(i);
+    ledger.note_queue_depth(ingress.depth);
+    // A park is signalled when the channel reports full just after a send;
+    // the runtime suspends the task rather than the carrier.
+    if ingress.is_full() do
+      ledger.note_producer_park();
+      budget.charge(1);
+    fi
+    i = i + 1;
+  done
+  ingress.close();
+  return;
+}
+
+// SinkAdapter: drains a result channel to a callback-shaped consumer,
+// counting what it saw so the fixture can assert totals.
+pub suspends fnc sink_drain(Channel<int> results): int {
+  let int drained = 0;
+  while do
+    let int value = readch results;
+    drained = drained + value;
+  done
+  return drained;
+}

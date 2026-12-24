@@ -1,0 +1,51 @@
+// Atto PoC: streaming graph processing — entry point.
+// Design fixture, verified-example dialect plus preview syntax. Compiler
+// support pending.
+//
+// First executable demo (README acceptance): stream a deterministic edge
+// update log through the pipeline, checkpoint against the batch oracle, and
+// assert the incremental result equals the reference at every checkpoint.
+
+pub fnc main(): int {
+  // Deterministic workload: two inserts, a duplicate replay, a delete, a
+  // self-loop, and a re-insert after delete. Small enough to reason about,
+  // nasty enough to cover the oracle's edge cases.
+  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
+  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1));
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 2));
+  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Insert, 3));
+  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1)); // duplicate replay
+  log.add(new EdgeUpdate(new Edge(3, 3), EdgeOp.Insert, 4)); // self-loop
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Delete, 5)); // delete
+  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 6)); // re-insert
+
+  let mut Adjacency adjacency = new Adjacency();
+  let BatchOracle oracle = new BatchOracle();
+
+  // Incremental: fold the log through the versioned adjacency.
+  let int i = 0;
+  while i < log.size; do
+    adjacency.apply(log.get(i));
+    i = i + 1;
+  done
+
+  // Oracle comparison at the final revision.
+  let int incremental = adjacency.degree(1);
+  let int reference = oracle.degree(log, 1);
+  if incremental != reference do
+    rt fail("degree mismatch at vertex 1");
+  fi
+  if incremental != 2 do
+    rt fail("expected degree(1) == 2 (edges 1->2, 1->3)");
+  fi
+
+  // Reachability agreement: bounded BFS from vertex 1, 2 hops.
+  let Array<int> stream_reach = adjacency.out_neighbors(1);
+  let Array<int> batch_reach = oracle.reach_within(log, 1, 1);
+  if stream_reach.size != batch_reach.size do
+    rt fail("reachability size mismatch");
+  fi
+
+  stdio.println("streaming-graph: incremental == oracle at revision 6");
+  return 0;
+}

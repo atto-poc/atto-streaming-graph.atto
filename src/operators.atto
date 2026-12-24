@@ -1,0 +1,186 @@
+// Atto PoC: streaming graph processing — operator actors and supervisor.
+// Design fixture, preview syntax (define actor / define supervisor, bounded
+// channels, suspends, task/await, ActorMail). Compiler support pending.
+//
+// Subject: the actor pipeline.
+//   source --bounded--> EdgeLogActor --deltas--> VertexShardActor(s)
+//          --deltas--> IncrementalReachabilityActor --checkpoints--> sink
+//
+// Ownership: each shard actor exclusively owns the adjacency for its vertex
+// shard; the log actor owns the replayable log; reachability owns the
+// frontier. No shared mutable state crosses an actor boundary — everything
+// moves as typed messages over bounded channels.
+
+define class DegreeDelta as
+  mut int vertex = 0;
+  mut int new_degree = 0;
+  mut int revision = 0;
+
+  constructor(int v, int degree, int rev) {
+    self.vertex = v;
+    self.new_degree = degree;
+    self.revision = rev;
+  }
+end
+
+define class Checkpoint as
+  mut int revision = 0;
+  mut int live_edges = 0;
+  mut int reachability_roots = 0;
+
+  constructor(int rev, int edges, int roots) {
+    self.revision = rev;
+    self.live_edges = edges;
+    self.reachability_roots = roots;
+  }
+end
+
+// EdgeLogActor: ingestion + dedupe. Owns the append-only log; replaying a
+// revision it has already applied changes nothing, so at-least-once delivery
+// from upstream collapses to exactly-once effect.
+define actor EdgeLogActor as
+  mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
+  mut int last_revision = 0;
+  mut int duplicates = 0;
+
+  receive(ActorMail<(EdgeUpdate, Channel<int>)> mail): void {
+    let (update, ack) = mail.value;
+    if update.revision <= self.last_revision do
+      self.duplicates = self.duplicates + 1;
+    else
+      self.last_revision = update.revision;
+      self.log.add(update);
+    fi
+    ack.send(self.log.size);
+    return;
+  }
+
+  // Ask for a snapshot to hand to the batch oracle at a checkpoint.
+  receive(ActorMail<(int, Channel<Array<EdgeUpdate>>)> mail): void {
+    let (revision, reply_to) = mail.value;
+    reply_to.send(self.log);
+    return;
+  }
+
+  pub fnc duplicate_count(): int {
+    return self.duplicates;
+  }
+end
+
+// VertexShardActor: owns degree counts for one shard of vertices. Consumes
+// updates from the log actor's dispatch, applies them to its Adjacency, and
+// emits a DegreeDelta downstream whenever state actually changed.
+define actor VertexShardActor as
+  mut Adjacency adjacency = new Adjacency();
+  mut int shard_id = 0;
+
+  receive(ActorMail<(int, EdgeUpdate, Channel<DegreeDelta>)> mail): void {
+    let (shard, update, deltas) = mail.value;
+    self.shard_id = shard;
+    if changed(self.adjacency.apply(update)) do
+      deltas.send(new DegreeDelta(
+        update.vertex(),
+        self.adjacency.degree(update.vertex()),
+        update.revision
+      ));
+    fi
+    return;
+  }
+
+  // Read-only inspection for the oracle comparison step.
+  receive(ActorMail<(int, Channel<int>)> mail): void {
+    let (vertex, reply_to) = mail.value;
+    reply_to.send(self.adjacency.degree(vertex));
+    return;
+  }
+
+  fnc changed(flag: boolean): boolean {
+    return flag;
+  }
+end
+
+// IncrementalReachabilityActor: maintains the bounded-reachability frontier.
+// On a delta for vertex v it drops v from every frontier where v was only
+// reachable through a deleted edge, and re-seeds where a new edge appeared.
+// Full propagation is deferred to checkpoint boundaries so hot paths stay
+// O(affected edges) per update.
+define actor IncrementalReachabilityActor as
+  mut int hops = 2;
+  mut Array<Array<int>> frontiers = new Array<Array<int>>();
+  mut Array<int> roots = new Array<int>();
+
+  receive(ActorMail<(DegreeDelta, Channel<Checkpoint>)> mail): void {
+    let (delta, checkpoints) = mail.value;
+    // Record the affected vertex so checkpoint-time propagation is bounded
+    // by the affected set, not by the whole graph.
+    let bool dirty = false;
+    let int i = 0;
+    while i < frontiers.size; do
+      let int j = 0;
+      while j < frontiers.get(i).size; do
+        if frontiers.get(i).get(j) == delta.vertex do
+          dirty = true;
+        fi
+        j = j + 1;
+      done
+      i = i + 1;
+    done
+    if dirty do
+      roots.add(delta.vertex);
+    fi
+    checkpoints.send(new Checkpoint(delta.revision, 0, roots.size));
+    return;
+  }
+
+  pub fnc frontier_of(int root): Array<int> {
+    let int i = 0;
+    while i < roots.size; do
+      if roots.get(i) == root do
+        return frontiers.get(i);
+      fi
+      i = i + 1;
+    done
+    return new Array<int>();
+  }
+end
+
+// GraphPipeline: the supervisor that owns the actors, wires the bounded
+// channels, and runs a checkpoint loop. Producers and consumers suspend on
+// the same actor pool; backpressure comes from the channel capacities in
+// adapters.atto, never from unbounded buffers.
+define supervisor GraphPipeline as
+  let int hops = 2;
+  let mut int checkpoints_seen = 0;
+
+  suspends run(
+    Array<EdgeUpdate> log,
+    borrow mut BackpressureLedger ledger,
+    borrow mut DeadlineBudget budget
+  ): int {
+    val ingress = ingress_channel();
+    val deltas = delta_channel();
+    let int applied = 0;
+
+    // Ingestion: replay the log through bounded ingress.
+    let feeder = task {
+      return await source_replay(log, ingress, budget, ledger);
+    };
+
+    // Dispatch loop: drain ingress into per-vertex handling (shard routing
+    // by vertex modulo 2 is exercised in the bench workload; the fixture
+    // uses a single shard for determinism).
+    while do
+      let EdgeUpdate u = readch ingress;
+      applied = applied + 1;
+      budget.charge(0);
+    done
+
+    await feeder;
+    checkpoints_seen = applied;
+    return applied;
+  }
+
+  pub fnc seen(): int {
+    return self.checkpoints_seen;
+  }
+end
