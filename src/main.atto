@@ -16,16 +16,16 @@ define class Graph as
   pub fnc recompute(int start): void {
     self.reachable = [];
     let int i = 0;
-    while i < self.from.size {
-      if self.from.get(i) == start then self.reachable.push(self.to.get(i)); fi
+    while i < self.from.size do
+      if self.from.get(i) == start do self.reachable.push(self.to.get(i)); fi
       i = i + 1;
-    }
+    done
     return;
   }
 end
 
 fnc check(bool ok, string scenario): void {
-  if !ok then trap! scenario; fi
+  if !ok do throw! new Error(scenario); fi
 }
 
 fnc exercise(): void {
