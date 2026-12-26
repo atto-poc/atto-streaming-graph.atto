@@ -54,6 +54,24 @@ here is a claim of compiler support or guest execution.
 - **Non-exhaustive match:** `docs/evidence.atto` matched only two of six
   statuses.
 
+## Owner rules applied (2026-12-26)
+
+These three rules come from the language owner. They are enforced with
+`tools/lint_atto_owner_rules.py` (in the session workspace) and take precedence
+over older spec examples that differ:
+
+1. **Explicit returns.** A value-producing `{ ... }` block (a match arm block, a
+   lambda body such as a `handle_state` callback, a `maybe ... else` arm) ends
+   with `^ value`. Implicit results are allowed only in
+   `if x then y else z fi` and in `::` callable bodies.
+2. **`using ... as @name`.** A `using` scope binds a const alias with `@`, or a
+   const-mut alias with `mut @` when the scope mutates the resource (writes,
+   commits, accepts, sets span attributes).
+3. **Ownership sigils at call sites only.** `take!`, `share!` and `copy!`
+   appear on arguments, never in parameter, field or return types. Signatures
+   use `mut` and `rebind`. `borrow!` is not written; borrowing is implicit,
+   and a writable loan is `mut x`.
+
 ## Constructs used, and where they are specified
 
 | Construct | Spec source | Used in |
@@ -88,7 +106,7 @@ here is a claim of compiler support or guest execution.
 | Select arm policies `once` / `case`, timer arms | `language/select-arm-policies-v1.md`, `language/timers-and-sleep-v1.md` | adapters |
 | Counted select `select<T>(n) over`, `select_stream`, `for await const x of` | `language/counted-select-v1.md` | adapters, operators |
 | `task<T> { }`, `TaskFuture`, `do nb task` | `language/typed-task-payload-sync-v1.md`, `language/task-future-control-v1.md` | main, operators |
-| `borrow! mut` loans that never cross an actor hop | `spec/04-ownership-and-memory.md`, `decisions/2026-12-22-suspension.md` | adapters, main |
+| `mut` writable loans (no `borrow!` sigil) that never cross an actor hop | `spec/04-ownership-and-memory.md`, `decisions/2026-12-22-suspension.md` | adapters, main |
 | `using telemetry.span(...)`, `with timeout(...)` | `spec/27-telemetry-source-identity-and-tracing.md`, `language/scoped-resource-timeout-v1.md` | operators, main, bench |
 | `trap!`, `defer`, `unless`, `guard` | `language/trap-result-v1.md`, `decisions/2026-12-22-drop-cleanup-ordering.md`, `spec/ifnot-unless.md`, `spec/29-guard.md` | main, tests |
 | `with { }` copy-update | `language/with-copy-update-v1.md` | tests |

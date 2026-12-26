@@ -90,8 +90,8 @@ fnc *gen final_barrier(g.Revision high, g.Revision last_barrier): Generator<op.G
 pub susp fnc source_replay(
   Generator<op.GraphItem> items,
   Channel<op.GraphItem> ingress,
-  borrow! mut BackpressureLedger ledger,
-  borrow! mut DeadlineBudget budget
+  mut BackpressureLedger ledger,
+  mut DeadlineBudget budget
 ) -> int {
   let mut sent = 0;
   for item in items do
