@@ -1,93 +1,117 @@
-// workload.atto — pinned performance workload for the streaming graph PoC.
-// Design fixture, preview syntax (suspends, task/await, bounded channels).
-// Compiler support pending; measurements are targets, not evidence yet.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Pinned performance workload (README "Performance experiment"): 1000 seeded
+// updates over 50 vertices, ~25% deletes, ~10% replays, self-loops allowed.
+// Every checkpoint (each 100 updates) is compared with the full batch oracle —
+// the old workload only compared the final state.
 //
-// README experiment: 1000 seeded updates, compare every checkpoint with full
-// batch computation; report updates/sec, affected vertices/update and retained
-// graph memory. Deterministic LCG seeding — same log on every host.
+// Reports updates/s, affected vertices per update and retained edges. The
+// numbers become evidence only with a runner receipt, a pinned compiler SHA
+// and measured allocation / peak memory; this file pins the workload so the
+// numbers are comparable across hosts and backends.
+//
+// Constructs: `define class` with a deterministic LCG, `*gen` generators,
+// lazy iterators, telemetry spans and the
+// monotonic clock, typed match, `<<` output.
 
-// Deterministic pseudo-random generator (LCG), no wall clock, no rand deps.
+import stdio from std.io;
+import time from std.time;
+import telemetry from std.telemetry;
+import g from +src/graph_domain;
+import oracle from +src/oracle;
+
+define pub const UPDATES: int = 1000;
+define pub const VERTICES: i64 = 50;
+define pub const CHECKPOINT_EVERY: int = 100;
+
+// Deterministic LCG: same log on every host. state < 2^31 and the multiplier
+// < 2^31, so the product never overflows checked i64 arithmetic.
 define class Lcg as
-  mut int state = 20261223;
-
-  pub fnc next(): int {
-    set self.state <- (self.state * 1103515245 + 12345) % 2147483647;
-    return self.state;
+  private i64 state = 20261223;
+  pub fnc next() -> i64 {
+    self.state = (self.state * 1103515245 + 12345) % 2147483647;
+    ^ self.state;
   }
-
-  pub fnc below(int bound): int {
-    return self.next() % bound;
-  }
+  pub fnc below(i64 bound) -> i64 :: self.next() % bound end
 end
 
-// Seeded update stream: inserts, deletes, occasional duplicates by
-// re-emitting an earlier revision's edge at a fresh revision.
-pub fnc seeded_log(int updates): Array<EdgeUpdate> {
-  let Lcg rng = new Lcg();
-  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
-  let int i = 1;
-  while i <= updates; do
-    let int src = rng.below(50);      // 50 vertices
-    let int dst = rng.below(50);
-    let EdgeOp op = EdgeOp.Insert;
-    if rng.below(4) == 0 do
-      set op <- EdgeOp.Delete;             // ~25% deletes
+pub fnc *gen seeded_log(int updates): Generator<g.EdgeUpdate> {
+  let mut rng = new Lcg();
+  let mut fresh = List<g.EdgeUpdate>.empty();
+  let mut rev = 0;
+  while fresh.length lt updates do
+    // ~10%: replay an earlier update with its ORIGINAL revision.
+    if !fresh.is_empty() and rng.below(10) eq 0 do
+      yield fresh[rng.below(fresh.length.to_i64()).to_int()];
+      continue;
     fi
-    log.add(new EdgeUpdate(new Edge(src, dst), op, i));
-    set i <- i + 1;
+    set rev <- rev + 1;
+    val src = rng.below(VERTICES);
+    val dst = rng.below(VERTICES);
+    val update = if rng.below(4) eq 0 then g.delete(src, dst, rev) else g.insert(src, dst, rev) fi;
+    fresh.push(update);
+    yield update;
   done
-  return log;
 }
 
-// Checkpoint accounting: how many vertices each update actually touched.
-// (A real implementation tracks this per delta; the fixture recomputes it.)
-pub fnc affected_vertices(Array<EdgeUpdate> log): int {
-  let mut Array<int> touched = new Array<int>();
-  let int i = 0;
-  while i < log.size; do
-    let int v = log.get(i).vertex();
-    let bool seen = false;
-    let int j = 0;
-    while j < touched.size; do
-      if touched.get(j) == v do
-        set seen <- true;
-      fi
-      set j <- j + 1;
-    done
-    if !seen do
-      touched.add(v);
+define pub struct BenchReport as
+  int deliveries;
+  int fresh_updates;
+  int checkpoints;
+  int retained_edges;
+  int affected_vertices;
+  Duration elapsed;
+end
+
+pub fnc run_pure(List<g.EdgeUpdate> log) -> Result<BenchReport, string> {
+  let mut adjacency = new g.Adjacency();
+  let mut affected = Set<g.VertexId>.empty();
+  let mut checkpoints = 0;
+  let mut fresh = 0;
+  val started = time.monotonic();
+  for update in log do
+    do match<void> adjacency.apply(update) over
+      on g.ApplyOutcome.Changed(delta) -> { affected.insert(delta.vertex); set fresh <- fresh + 1; }
+      on g.ApplyOutcome.Unchanged(_) -> { set fresh <- fresh + 1; }
+      on g.ApplyOutcome.Replay(_) -> { }
+    end
+    if fresh gt 0 and fresh % CHECKPOINT_EVERY eq 0 and adjacency.watermark().value eq fresh.to_u64() do
+      val at = adjacency.watermark();
+      val divergence = oracle.compare(adjacency.snapshot(at), oracle.snapshot_at(log, at));
+      guard divergence eq oracle.Divergence.Agree {
+        return Err("checkpoint r=${at.value}: ${divergence}");
+      }
+      set checkpoints <- checkpoints + 1;
     fi
-    set i <- i + 1;
   done
-  return touched.size;
+  ^ Ok(BenchReport(
+    deliveries: log.length,
+    fresh_updates: fresh,
+    :checkpoints,
+    retained_edges: adjacency.live_edges(),
+    affected_vertices: affected.length,
+    elapsed: time.monotonic() - started
+  ));
 }
 
-// Throughput shape (logical ticks, not wall clock — determinism first):
-// updates/sec is measured by the runner receipt when guest execution lands;
-// this file pins the workload so the number is comparable across hosts.
-pub fnc main(): int {
-  let Array<EdgeUpdate> log = seeded_log(1000);
-  if log.size != 1000 do
-    throw! new Error("workload size");
-  fi
-
-  let mut Adjacency adjacency = new Adjacency();
-  let BatchOracle oracle = new BatchOracle();
-
-  let int i = 0;
-  while i < log.size; do
-    adjacency.apply(log.get(i));
-    set i <- i + 1;
-  done
-
-  // Final-revision parity on the full workload.
-  let int live = adjacency.live_edges();
-  let int batch_live = oracle.live_set(log).size;
-  if live != batch_live do
-    throw! new Error("1000-update parity: incremental vs batch live edges");
-  fi
-
-  let int touched = affected_vertices(log);
-  stdio.println("workload: 1000 updates, live=" + live + ", touched=" + touched);
-  return 0;
+pub susp fnc main() -> int {
+  using telemetry.span("streaming-graph.bench") as span {
+    // The layout binding for EdgeLogColumns (SoA) is declared in
+    // src/graph_domain.atto; how a collection opts into it is not yet
+    // specified, so this binding uses the default layout.
+    val List<g.EdgeUpdate> log = seeded_log(UPDATES).collect(max_items = 2 * UPDATES);
+    val report = match<BenchReport> run_pure(log) over
+      on Ok(r) -> r,
+      on Err(reason) -> { stdio.err << "bench parity failure: ${reason}"; ^ 1; }
+    end;
+    unless report.fresh_updates eq UPDATES and report.checkpoints eq UPDATES / CHECKPOINT_EVERY {
+      stdio.err << "workload shape changed: ${report.fresh_updates} fresh, ${report.checkpoints} checkpoints";
+      ^ 1;
+    }
+    val per_second = (report.fresh_updates.to_double() / report.elapsed.as_seconds_f64()).round();
+    span.set_attribute("bench.updates_per_second", per_second);
+    stdio.out << "workload: ${report.deliveries} deliveries (${report.fresh_updates} fresh), "
+      + "${report.checkpoints} checkpoints agree, retained=${report.retained_edges}, "
+      + "affected=${report.affected_vertices}, ${per_second} updates/s (host-local, not evidence)";
+    ^ 0;
+  }
 }

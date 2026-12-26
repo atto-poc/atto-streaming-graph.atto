@@ -1,186 +1,293 @@
-// Atto PoC: streaming graph processing — operator actors and supervisor.
-// Design fixture, preview syntax (define actor / define supervisor, bounded
-// channels, suspends, task/await, ActorMail). Compiler support pending.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The actor pipeline:
 //
-// Subject: the actor pipeline.
-//   source --bounded--> EdgeLogActor --deltas--> VertexShardActor(s)
-//          --deltas--> IncrementalReachabilityActor --checkpoints--> sink
+//   source --bounded--> EdgeLog --> ShardRouter --> VertexShard[0..N)
+//                                                      \  (fan-in pipes)
+//                                                       --> Checkpointer --> checkpoints
 //
-// Ownership: each shard actor exclusively owns the adjacency for its vertex
-// shard; the log actor owns the replayable log; reachability owns the
-// frontier. No shared mutable state crosses an actor boundary — everything
-// moves as typed messages over bounded channels.
+// Updates and checkpoint barriers travel IN-BAND as one typed stream, so a
+// Barrier(r) reaches each shard behind every update <= r routed to it (the
+// runtime keeps per-sender mailbox FIFO). Each shard answers the barrier with
+// an owned snapshot; the Checkpointer merges N of them and compares against
+// the batch oracle over the log prefix. Nothing mutable crosses an actor
+// boundary: every hop moves an owned, immutable value.
+//
+// Constructs: `define actor ... receives A emits B` with `emit(...)` and
+// `spawn A() pipe spawn B()` graphs (language/declared-actor-pipe-signatures-v1.md,
+// language/actor-pipe-port-contracts-v1.md, language/mixed-endpoint-pipe-v1.md);
+// sealed handle_state; `init {}` + `take_init()` + `spawn ... with {}`
+// (language/actor-spawn-options-v1.md); typed request/reply; `define supervisor`
+// with restart policies; typed pub/sub topics (language/actor-pubsub-v1.md);
+// `is T as x` narrowing; `define serial actor`.
 
-define class DegreeDelta as
-  mut int vertex = 0;
-  mut int new_degree = 0;
-  mut int revision = 0;
+import actors from std.actors;
+import collections from std.collections;
+import telemetry from std.telemetry;
+import g from +src/graph_domain;
+import oracle from +src/oracle;
 
-  constructor(int v, int degree, int rev) {
-    set self.vertex <- v;
-    set self.new_degree <- degree;
-    set self.revision <- rev;
+define pub const SHARDS: int = 2;
+define pub const MAX_RETAINED_LOG: int = 100000;
+
+// --- stream elements ------------------------------------------------------------------
+
+define pub enum GraphItem as
+  Update(g.EdgeUpdate)
+  Barrier(g.Revision)
+  End
+end
+
+define pub enum ShardEvent as
+  Delta(g.DegreeDelta)
+  AtBarrier(int, g.GraphSnapshot)   // shard id, snapshot at the barrier
+  Drained(int)
+end
+
+define pub struct Checkpoint as
+  g.Revision revision;
+  int live_edges;
+  int affected_vertices;
+  int duplicates_dropped;
+  oracle.Divergence divergence;
+end
+
+define pub class LogPrefix implements actors.UnaryRequest<(List<g.EdgeUpdate>, int)> as
+  const g.Revision at;
+end
+
+// --- EdgeLog: ingestion + global dedupe -------------------------------------------------
+// Owns the replayable log. A revision at or below the high-water mark is a
+// replay and is dropped here (the shards repeat the check per shard, as
+// defense in depth). Serial: the log order IS the stream order.
+
+define pub serial actor EdgeLog receives GraphItem | LogPrefix emits GraphItem as
+  state {
+    let List<g.EdgeUpdate> log: [];
+    let g.Revision high_water: g.Revision(0);
+    let int duplicates: 0;
+  }
+
+  receive(ActorMail<GraphItem | LogPrefix> mail) -> void using state.read, state.write {
+    do match<void> mail.value over
+      is GraphItem as item -> { self.ingest(item); }
+      is LogPrefix as request -> {
+        // Owned copy of the prefix; no loan of the log leaves the actor.
+        val prefix = self.handle_state(critical-read |s| -> (
+          s.log.iter().filter(|u| -> u.revision.value lte request.at.value).collect(max_items = MAX_RETAINED_LOG),
+          s.duplicates
+        ));
+        mail.respond_with(prefix).or_throw();
+      }
+    end
+  }
+
+  private fnc ingest(GraphItem item) -> void using state.write {
+    do match<void> item over
+      on GraphItem.Update(update) -> {
+        val fresh = self.handle_state(critical-write |mut s| -> {
+          if s.high_water.covers(update.revision) do
+            s.duplicates += 1;
+            false
+          else
+            guard s.log.length lt MAX_RETAINED_LOG { raise! new LogFull(MAX_RETAINED_LOG); }
+            s.high_water = update.revision;
+            s.log.push(update);
+            true
+          fi
+        });
+        if fresh do emit(item); fi
+      }
+      on _ -> { emit(item); }          // barriers and End pass through in order
+    end
   }
 end
 
-define class Checkpoint as
-  mut int revision = 0;
-  mut int live_edges = 0;
-  mut int reachability_roots = 0;
+define pub class LogFull extends Error as
+  constructor(int limit) { super("edge log retention limit ${limit} reached"); }
+end
 
-  constructor(int rev, int edges, int roots) {
-    set self.revision <- rev;
-    set self.live_edges <- edges;
-    set self.reachability_roots <- roots;
+// --- ShardRouter ------------------------------------------------------------------------------
+// Routes updates by source vertex, broadcasts barriers and End to every shard.
+
+define pub actor ShardRouter receives GraphItem as
+  init {
+    List<ActorRef<VertexShard>> shards;
+  }
+  state {
+    let List<ActorRef<VertexShard>> shards: [];
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> { s.shards = startup.shards; });
+  }
+
+  receive(ActorMail<GraphItem> mail) -> void using state.read {
+    val shards = self.handle_state(critical-read |s| -> s.shards.clone());
+    do match<void> mail.value over
+      on GraphItem.Update(update) -> {
+        val index = (update.edge.src.value % shards.length.to_i64()).to_int();
+        send mail.value to shards[index];
+      }
+      on _ -> {
+        for shard in shards do send mail.value to shard; done
+      }
+    end
   }
 end
 
-// EdgeLogActor: ingestion + dedupe. Owns the append-only log; replaying a
-// revision it has already applied changes nothing, so at-least-once delivery
-// from upstream collapses to exactly-once effect.
-define actor EdgeLogActor as
-  mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
-  mut int last_revision = 0;
-  mut int duplicates = 0;
+// --- VertexShard ------------------------------------------------------------------------------
+// Exclusively owns the Adjacency for its source vertices. Emits a Delta only
+// when state actually changed (the old code wrapped the bool in a pointless
+// `changed(...)` helper and emitted per call).
 
-  receive(ActorMail<(EdgeUpdate, Channel<int>)> mail): void {
-    let (update, ack) = mail.value;
-    if update.revision <= self.last_revision do
-      set self.duplicates <- self.duplicates + 1;
-    else
-      set self.last_revision <- update.revision;
-      self.log.add(update);
-    fi
-    ack.send(self.log.size);
-    return;
+define pub serial actor VertexShard receives GraphItem emits ShardEvent as
+  init {
+    int shard_id;
+  }
+  state {
+    let int shard_id: 0;
+    let g.Adjacency adjacency: new g.Adjacency();
   }
 
-  // Ask for a snapshot to hand to the batch oracle at a checkpoint.
-  receive(ActorMail<(int, Channel<Array<EdgeUpdate>>)> mail): void {
-    let (revision, reply_to) = mail.value;
-    reply_to.send(self.log);
-    return;
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> { s.shard_id = startup.shard_id; });
   }
 
-  pub fnc duplicate_count(): int {
-    return self.duplicates;
-  }
-end
-
-// VertexShardActor: owns degree counts for one shard of vertices. Consumes
-// updates from the log actor's dispatch, applies them to its Adjacency, and
-// emits a DegreeDelta downstream whenever state actually changed.
-define actor VertexShardActor as
-  mut Adjacency adjacency = new Adjacency();
-  mut int shard_id = 0;
-
-  receive(ActorMail<(int, EdgeUpdate, Channel<DegreeDelta>)> mail): void {
-    let (shard, update, deltas) = mail.value;
-    set self.shard_id <- shard;
-    if changed(self.adjacency.apply(update)) do
-      deltas.send(new DegreeDelta(
-        update.vertex(),
-        self.adjacency.degree(update.vertex()),
-        update.revision
-      ));
-    fi
-    return;
-  }
-
-  // Read-only inspection for the oracle comparison step.
-  receive(ActorMail<(int, Channel<int>)> mail): void {
-    let (vertex, reply_to) = mail.value;
-    reply_to.send(self.adjacency.degree(vertex));
-    return;
-  }
-
-  fnc changed(flag: boolean): boolean {
-    return flag;
+  receive(ActorMail<GraphItem> mail) -> void using state.write {
+    val event = self.handle_state(critical-write |mut s| -> match<Option<ShardEvent>> mail.value over
+      on GraphItem.Update(update) -> match<Option<ShardEvent>> s.adjacency.apply(update) over
+        on g.ApplyOutcome.Changed(delta) -> Some(ShardEvent.Delta(delta)),
+        on _ -> None
+      end,
+      on GraphItem.Barrier(at) -> Some(ShardEvent.AtBarrier(s.shard_id, s.adjacency.snapshot(at))),
+      on GraphItem.End -> Some(ShardEvent.Drained(s.shard_id))
+    end);
+    do match<void> event over
+      on Some(e) -> { emit(e); }
+      on None -> {}
+    end
   }
 end
 
-// IncrementalReachabilityActor: maintains the bounded-reachability frontier.
-// On a delta for vertex v it drops v from every frontier where v was only
-// reachable through a deleted edge, and re-seeds where a new edge appeared.
-// Full propagation is deferred to checkpoint boundaries so hot paths stay
-// O(affected edges) per update.
-define actor IncrementalReachabilityActor as
-  mut int hops = 2;
-  mut Array<Array<int>> frontiers = new Array<Array<int>>();
-  mut Array<int> roots = new Array<int>();
+// --- Checkpointer -----------------------------------------------------------------------------
+// Fan-in of every shard. On the N-th AtBarrier(r) it merges, fetches the log
+// prefix, recomputes the batch oracle and emits a Checkpoint carrying the
+// typed Divergence. Affected vertices are counted from Deltas between barriers.
 
-  receive(ActorMail<(DegreeDelta, Channel<Checkpoint>)> mail): void {
-    let (delta, checkpoints) = mail.value;
-    // Record the affected vertex so checkpoint-time propagation is bounded
-    // by the affected set, not by the whole graph.
-    let bool dirty = false;
-    let int i = 0;
-    while i < frontiers.size; do
-      let int j = 0;
-      while j < frontiers.get(i).size; do
-        if frontiers.get(i).get(j) == delta.vertex do
-          set dirty <- true;
-        fi
-        set j <- j + 1;
-      done
-      set i <- i + 1;
+define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
+  init {
+    int shards;
+    ActorRef<EdgeLog> log;
+  }
+  state {
+    let int shards: 0;
+    let ActorRef<EdgeLog> log;
+    let Map<u64, List<g.GraphSnapshot>> pending: {};
+    let Set<g.VertexId> affected: Set.empty();
+    let int drained: 0;
+  }
+
+  on_start() -> void using state.write {
+    val startup = self.take_init();
+    self.handle_state(critical-write |mut s| -> {
+      s.shards = startup.shards;
+      s.log = startup.log;
+    });
+  }
+
+  susp receive(ActorMail<ShardEvent> mail) -> void using state.read, state.write {
+    do match<void> mail.value over
+      on ShardEvent.Delta(delta) -> {
+        self.handle_state(critical-write |mut s| -> { s.affected.insert(delta.vertex); });
+      }
+      on ShardEvent.AtBarrier(_, snapshot) -> {
+        val ready = self.handle_state(critical-write |mut s| -> {
+          val parts = s.pending.get_or_insert(snapshot.revision.value, || -> []);
+          parts.push(snapshot);
+          if parts.length eq s.shards do
+            val taken = s.pending.remove(snapshot.revision.value).unwrap();
+            val touched = s.affected.length;
+            s.affected = Set.empty();
+            Some((taken, touched, s.log))
+          else
+            None
+          fi
+        });
+        // The awaits run OUTSIDE the guard: no state loan crosses suspension.
+        do match<void> ready over
+          on Some((parts, touched, log)) -> {
+            using telemetry.span("graph.checkpoint") as span {
+              val at = snapshot.revision;
+              val incremental = g.merge(at, parts);
+              val (prefix, duplicates) = await log.request(LogPrefix(:at));
+              val divergence = oracle.compare(incremental, oracle.snapshot_at(prefix, at));
+              span.set_attribute("graph.revision", at.value);
+              span.set_attribute("graph.agree", divergence eq oracle.Divergence.Agree);
+              emit(Checkpoint(
+                revision: at,
+                live_edges: incremental.live_edges(),
+                affected_vertices: touched,
+                duplicates_dropped: duplicates,
+                :divergence
+              ));
+            }
+          }
+          on None -> {}
+        end
+      }
+      on ShardEvent.Drained(_) -> {
+        val all_drained = self.handle_state(critical-write |mut s| -> { s.drained += 1; s.drained eq s.shards });
+        // Every barrier precedes End in each shard's stream and this actor is
+        // serial, so the final checkpoint was emitted before we get here.
+        // Terminating completes the pipe, which closes the sink.
+        if all_drained do terminate! self; fi
+      }
+    end
+  }
+end
+
+// --- supervisor ---------------------------------------------------------------------------------
+
+define pub class Start implements actors.UnaryRequest<ActorRef<EdgeLog>> as
+  const Channel<Checkpoint> sink;
+end
+
+define pub supervisor GraphPipeline receives Start as
+  susp receive(ActorMail<Start> mail) -> void {
+    val sink = mail.value.sink;
+    val log = await self.spawn_actor(EdgeLog(), restart: #permanent);
+    // `await` is only legal in a suspending body, so spawn in a loop rather than
+    // inside a plain map lambda.
+    let mut shards = List<ActorRef<VertexShard>>.empty();
+    for id in 0..SHARDS do
+      shards.push(await spawn VertexShard() with {
+        init { shard_id = id; }
+        resources { mailbox_capacity = 64; }
+      });
     done
-    if dirty do
-      roots.add(delta.vertex);
-    fi
-    checkpoints.send(new Checkpoint(delta.revision, 0, roots.size));
-    return;
-  }
+    val router = await spawn ShardRouter() with { init { :shards } };
+    val checkpointer = await spawn Checkpointer() with { init { shards = SHARDS; :log } };
 
-  pub fnc frontier_of(int root): Array<int> {
-    let int i = 0;
-    while i < roots.size; do
-      if roots.get(i) == root do
-        return frontiers.get(i);
-      fi
-      set i <- i + 1;
-    done
-    return new Array<int>();
-  }
-end
+    // Linear part of the graph, then fan-in, then a mixed endpoint into the sink.
+    log pipe router;
+    for shard in shards do shard pipe checkpointer; done
+    checkpointer pipe sink;
 
-// GraphPipeline: the supervisor that owns the actors, wires the bounded
-// channels, and runs a checkpoint loop. Producers and consumers suspend on
-// the same actor pool; backpressure comes from the channel capacities in
-// adapters.atto, never from unbounded buffers.
-define supervisor GraphPipeline as
-  let int hops = 2;
-  let mut int checkpoints_seen = 0;
-
-  suspends run(
-    Array<EdgeUpdate> log,
-    borrow mut BackpressureLedger ledger,
-    borrow mut DeadlineBudget budget
-  ): int {
-    val ingress = ingress_channel();
-    val deltas = delta_channel();
-    let int applied = 0;
-
-    // Ingestion: replay the log through bounded ingress.
-    let feeder = task {
-      return await source_replay(log, ingress, budget, ledger);
+    // Checkpoints are also published for any other subscriber (dashboards, tests).
+    val topic = actors.group("graph").topic<Checkpoint>("checkpoints");
+    do nb task {
+      for await const checkpoint of sink.tee().async_iter() {
+        topic.try_publish(share! checkpoint).or_throw();
+      }
     };
-
-    // Dispatch loop: drain ingress into per-vertex handling (shard routing
-    // by vertex modulo 2 is exercised in the bench workload; the fixture
-    // uses a single shard for determinism).
-    while do
-      let EdgeUpdate u = readch ingress;
-      set applied <- applied + 1;
-      budget.charge(0);
-    done
-
-    await feeder;
-    set checkpoints_seen <- applied;
-    return applied;
+    mail.respond_with(log).or_throw();
   }
 
-  pub fnc seen(): int {
-    return self.checkpoints_seen;
+  // A crashed shard loses only in-memory state; the log can rebuild it, so the
+  // whole run restarts from the last agreeing checkpoint rather than guessing.
+  susp on_panic(Failure f) -> void {
+    await self.escalate(f);
   }
 end
