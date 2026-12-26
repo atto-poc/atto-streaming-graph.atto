@@ -1,0 +1,78 @@
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Batch snapshot oracle: recompute the graph at a revision from the whole log,
+// independently of Adjacency. The incremental result must equal this at every
+// checkpoint — the core acceptance obligation.
+//
+// Deliberately a different algorithm from Adjacency.apply: dedupe by revision
+// first (keep the first delivery of each revision), sort, then let the LAST
+// operation per edge decide liveness. Two different derivations agreeing is
+// the evidence; one algorithm checked against itself would prove nothing.
+//
+// Constructs: lazy iterator pipelines with bounded collect
+// (language/iterator-stream-lazy-v1.md), group_by / fold, `|>` stages and
+// pipeline subject patterns, return-first `fnc T <- name` with `ensures`.
+
+import collections from std.collections;
+import g from +src/graph_domain;
+
+define pub const MAX_LOG: int = 1000000;
+
+// The effective history at `at`: each revision once, in revision order.
+pub fnc effective(List<g.EdgeUpdate> log, g.Revision at) -> List<g.EdgeUpdate> {
+  ^ log.iter()
+    .filter(|u| -> u.revision.value lte at.value)
+    .unique_by(|u| -> u.revision)                 // first delivery wins; replays drop
+    .sorted_by(|u| -> u.revision)
+    .collect(max_items = MAX_LOG);
+}
+
+pub fnc g.GraphSnapshot <- snapshot_at(List<g.EdgeUpdate> log, g.Revision at)
+  ensures |result| -> result.revision eq at;
+::
+  val last_op = effective(log, at).iter()
+    .group_by(|u| -> u.edge, |u| -> u.op)          // ordered values per edge
+    .map_values(|ops| -> ops.last().unwrap());
+  ^ g.GraphSnapshot(
+    revision: at,
+    edges: last_op.entries().iter()
+      .filter(|entry| -> entry.value eq g.EdgeOp.Insert)
+      .map(|entry| -> entry.key)
+      .collect_persistent_set()
+  );
+end
+
+pub fnc degree(List<g.EdgeUpdate> log, g.Revision at, g.VertexId v) -> int {
+  ^ snapshot_at(log, at) |> |snapshot| -> snapshot.degree(v);
+}
+
+pub fnc reach_within(List<g.EdgeUpdate> log, g.Revision at, g.VertexId root, int hops) -> List<g.VertexId> {
+  ^ g.reach_within(snapshot_at(log, at), root, hops);
+}
+
+// Highest revision present in the log (the final checkpoint).
+pub fnc head_revision(List<g.EdgeUpdate> log) -> g.Revision {
+  ^ log.iter().map(|u| -> u.revision.value).max().map(|r| -> g.Revision(r)).unwrap_or(g.Revision(0));
+}
+
+// Field-by-field comparison with a typed diagnosis instead of a bare bool.
+define pub enum Divergence as
+  Agree
+  RevisionMismatch(g.Revision, g.Revision)
+  EdgeCountMismatch(int, int)
+  MissingEdge(g.Edge)       // in the oracle, not in the incremental result
+  ExtraEdge(g.Edge)         // in the incremental result, not in the oracle
+end
+
+pub fnc compare(g.GraphSnapshot incremental, g.GraphSnapshot reference) -> Divergence {
+  guard incremental.revision eq reference.revision {
+    return Divergence.RevisionMismatch(incremental.revision, reference.revision);
+  }
+  ^ match<Divergence> (reference.edges.difference(incremental.edges).first(),
+                       incremental.edges.difference(reference.edges).first()) over
+    on (Some(missing), _) -> Divergence.MissingEdge(missing),
+    on (None, Some(extra)) -> Divergence.ExtraEdge(extra),
+    on (None, None) when incremental.live_edges() neq reference.live_edges() ->
+      Divergence.EdgeCountMismatch(incremental.live_edges(), reference.live_edges()),
+    on (None, None) -> Divergence.Agree
+  end;
+}

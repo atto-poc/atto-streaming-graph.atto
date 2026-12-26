@@ -1,107 +1,159 @@
-// Atto PoC: streaming graph processing — adapters, channels, backpressure.
-// Design fixture, preview syntax (suspends, task/await, Channel<T>, deadline
-// accounting). Compiler support pending.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// The edges of the system: a source that replays a log as a typed stream with
+// in-band checkpoint barriers, bounded channels, backpressure and deadline
+// accounting, and a sink that drains checkpoints.
 //
-// Subject: the edges of the system. A SourceAdapter pushes EdgeUpdates into a
-// bounded channel; the pipeline consumes them; a SinkAdapter drains results.
-// Backpressure is structural: bounded capacity means a slow consumer suspends
-// the producer's task instead of growing an unbounded queue. Deadline
-// accounting records how long producers ever suspended, as a measurable
-// backpressure signal rather than a wall-clock assertion.
+// Backpressure is structural: a bounded channel suspends a producer that runs
+// ahead; it never grows an unbounded queue. A park is measured EXACTLY with an
+// immediate probe (try_send -> Accepted | Full(T) | Closed(T), which registers
+// no waiter) before the suspending send. The old code sent first and then
+// asked `is_full()`, which counted a park whenever the send merely filled the
+// last slot.
+//
+// Constructs: `fnc *gen` generators with `yield` / `yield*` (iterator-stream-lazy-v1),
+// immediate probes (spec/27-channel-immediate-probes.md), `<<` / `>>` channel
+// I/O (io-direction-shorthand-v1), mixed endpoint pipes (mixed-endpoint-pipe-v1),
+// select arm policies and counted/streaming select (select-arm-policies-v1,
+// counted-select-v1), `for await const x of ...`, timers, `susp` effects.
 
-// Bounded ingress queue in front of the edge log. Capacity is deliberately
-// small (4) so the fixture exercises suspension: a producer that runs ahead
-// parks on writech until the log actor drains.
-pub fnc ingress_channel(): Channel<EdgeUpdate> {
-  return Channel<EdgeUpdate>.bounded(4);
-}
+import time from std.time;
+import g from +src/graph_domain;
+import op from +src/operators;
 
-// Delta events (which vertex's degree changed) flow shard -> operator over
-// a bounded channel of the same discipline.
-pub fnc delta_channel(): Channel<int> {
-  return Channel<int>.bounded(8);
-}
+define pub const INGRESS_CAPACITY: int = 4;     // deliberately tiny: the fixture must park
+define pub const SINK_CAPACITY: int = 8;
 
-// Backpressure accounting: every time the pipeline records a suspension it
-// bumps these counters. They are pure state — the harness inspects them.
-define class BackpressureLedger as
-  mut int producer_suspensions = 0;
-  mut int consumer_suspensions = 0;
-  mut int queue_high_watermark = 0;
+pub fnc ingress_channel() -> Channel<op.GraphItem> :: Channel<op.GraphItem>.bounded(INGRESS_CAPACITY) end
+pub fnc sink_channel() -> Channel<op.Checkpoint> :: Channel<op.Checkpoint>.bounded(SINK_CAPACITY) end
 
-  pub fnc note_producer_park(): void {
-    set self.producer_suspensions <- self.producer_suspensions + 1;
-    return;
+// --- accounting -------------------------------------------------------------------------
+
+define pub class BackpressureLedger as
+  private int producer_parks = 0;
+  private int consumer_parks = 0;
+  private int high_watermark = 0;
+
+  pub fnc note_producer_park() -> void { self.producer_parks += 1; }
+  pub fnc note_consumer_park() -> void { self.consumer_parks += 1; }
+  pub fnc note_depth(int depth) -> void {
+    if depth gt self.high_watermark do self.high_watermark = depth; fi
   }
-
-  pub fnc note_consumer_park(): void {
-    set self.consumer_suspensions <- self.consumer_suspensions + 1;
-    return;
-  }
-
-  pub fnc note_queue_depth(int depth): void {
-    if depth > self.queue_high_watermark do
-      set self.queue_high_watermark <- depth;
-    fi
-    return;
-  }
+  pub fnc producer_parks() -> int :: self.producer_parks end
+  pub fnc consumer_parks() -> int :: self.consumer_parks end
+  pub fnc high_watermark() -> int :: self.high_watermark end
 end
 
-// Deadline accounting for a checkpoint: the pipeline is allowed a budget of
-// logical ticks; a producer that parks more than `budget` times within one
-// checkpoint window misses its deadline. Logical (not wall) ticks keep the
-// fixture deterministic across hosts.
-define class DeadlineBudget as
-  mut int budget = 10;
-  mut int spent = 0;
+// Logical-tick budget per checkpoint window: deterministic across hosts.
+define pub class DeadlineBudget as
+  private int budget;
+  private int spent = 0;
+  constructor(int budget) { self.budget = budget; }
+  constructor() { self(10); }                   // arity overload, spec/27 §1
 
-  pub fnc charge(int amount): boolean {
-    set self.spent <- self.spent + amount;
-    return self.spent <= self.budget;
-  }
-
-  pub fnc missed(): boolean {
-    return self.spent > self.budget;
-  }
-
-  pub fnc reset(): void {
-    set self.spent <- 0;
-    return;
-  }
+  pub fnc charge(int amount) -> bool
+    requires amount gte 0;
+  ::
+    self.spent += amount;
+    ^ self.spent lte self.budget;
+  end
+  pub fnc missed() -> bool :: self.spent gt self.budget end
+  pub fnc reset() -> void { self.spent = 0; }
 end
 
-// SourceAdapter: replays a deterministic log through the bounded ingress
-// channel. Each park on the channel charges the deadline budget, so an
-// overloaded pipeline shows up as a missed deadline instead of a hang.
-pub suspends fnc source_replay(
-  Array<EdgeUpdate> log,
-  Channel<EdgeUpdate> ingress,
-  borrow mut DeadlineBudget budget,
-  borrow mut BackpressureLedger ledger
-): void {
-  let int i = 0;
-  while i < log.size; do
-    writech ingress, log.get(i);
-    ledger.note_queue_depth(ingress.depth);
-    // A park is signalled when the channel reports full just after a send;
-    // the runtime suspends the task rather than the carrier.
-    if ingress.is_full() do
-      ledger.note_producer_park();
-      budget.charge(1);
+// --- source -------------------------------------------------------------------------------
+
+// The log as a stream: every update, a Barrier at the running high-water mark
+// after each `every` updates, a final Barrier at the head, then End.
+pub fnc *gen with_barriers(List<g.EdgeUpdate> log, int every): Generator<op.GraphItem>
+  requires every gte 1;
+::
+  let mut high = g.Revision(0);
+  let mut last_barrier = g.Revision(0);
+  for (index, update) in log.enumerate() do
+    yield op.GraphItem.Update(update);
+    if update.revision.value gt high.value do set high <- update.revision; fi
+    // A barrier only when the high-water mark moved: two barriers at the same
+    // revision would make the Checkpointer emit that checkpoint twice.
+    if (index + 1) % every eq 0 and high.value gt last_barrier.value do
+      yield op.GraphItem.Barrier(high);
+      set last_barrier <- high;
     fi
-    set i <- i + 1;
+  done
+  yield* final_barrier(high, last_barrier);
+end
+
+fnc *gen final_barrier(g.Revision high, g.Revision last_barrier): Generator<op.GraphItem> {
+  if high.value gt last_barrier.value do yield op.GraphItem.Barrier(high); fi
+  yield op.GraphItem.End;
+}
+
+pub susp fnc source_replay(
+  Generator<op.GraphItem> items,
+  Channel<op.GraphItem> ingress,
+  borrow! mut BackpressureLedger ledger,
+  borrow! mut DeadlineBudget budget
+) -> int {
+  let mut sent = 0;
+  for item in items do
+    // Probe first: Accepted means no park happened.
+    do match<void> ingress.try_send(item) over
+      on Accepted -> {}
+      on Full(returned) -> {
+        ledger.note_producer_park();
+        budget.charge(1);
+        ingress << take! returned;          // suspends the task, never the carrier
+      }
+      on Closed(_) -> { return sent; }
+    end
+    ledger.note_depth(ingress.depth);
+    set sent <- sent + 1;
   done
   ingress.close();
-  return;
+  ^ sent;
 }
 
-// SinkAdapter: drains a result channel to a callback-shaped consumer,
-// counting what it saw so the fixture can assert totals.
-pub suspends fnc sink_drain(Channel<int> results): int {
-  let int drained = 0;
-  while do
-    let int value = readch results;
-    set drained <- drained + value;
-  done
-  return drained;
+// --- sink ---------------------------------------------------------------------------------
+
+define pub enum SinkStop as
+  Completed
+  Cancelled
+  Stalled(Duration)
+end
+
+// Drain checkpoints until the pipe closes. Three arms, three policies:
+//   * cancellation is honoured exactly once,
+//   * checkpoints are consumed as they arrive,
+//   * a stall (no checkpoint for `stall_after`) stops the run instead of hanging.
+pub susp fnc drain(
+  Channel<op.Checkpoint> sink,
+  Channel<Unit> cancel,
+  Duration stall_after,
+  susp fnc(op.Checkpoint) -> void on_checkpoint
+) -> SinkStop {
+  loop {
+    val Option<SinkStop> stop = await select<Option<SinkStop>> {
+      once cancel >> val _ -> Some(SinkStop.Cancelled);
+      case sink >> val next -> match<Option<SinkStop>> next over
+        on Some(checkpoint) -> { await on_checkpoint(checkpoint); None },
+        on None -> Some(SinkStop.Completed)        // pipe closed after End
+      end;
+      case time.after(stall_after) >> val _ -> Some(SinkStop.Stalled(stall_after));
+    };
+    if stop.is_some() do ^ stop.unwrap(); fi
+  }
+}
+
+// Batched variant for the bench: up to `batch` checkpoints per admission.
+pub susp fnc drain_batched(Channel<op.Checkpoint> sink, int batch) -> List<op.Checkpoint> {
+  val Future<Array<op.Checkpoint>> pending = select<op.Checkpoint>(batch) over
+    when readch sink: op.Checkpoint checkpoint -> checkpoint
+  end;
+  ^ (await pending).to_list();
+}
+
+// Stream view of the same sink for `for await` consumers.
+pub fnc checkpoint_stream(Channel<op.Checkpoint> sink) -> Stream<op.Checkpoint> {
+  ^ select_stream<op.Checkpoint> over
+    when readch sink: op.Checkpoint checkpoint -> checkpoint
+  end;
 }

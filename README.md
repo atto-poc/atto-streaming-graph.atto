@@ -2,6 +2,10 @@
 
 Experimental AttoLang proof of concept. No executed evidence yet.
 
+## Tip-of-spec source (2026-12-25, TARGET SOURCE)
+
+All `.atto` files target the tip of [atto-spec](https://github.com/atto-lang/atto-spec) (`79303cef`), including TARGET constructs no compiler accepts yet. **NOT_EXECUTED.** The demo runs a pure single-owner fold and a sharded actor pipeline (`EdgeLog -> ShardRouter -> VertexShard[N] -> Checkpointer`, with in-band checkpoint barriers and exact backpressure accounting). Both compare the incremental graph with an independent batch oracle at **every** checkpoint. [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md) maps each construct to its spec chapter and lists the bugs fixed in this pass. One example: the old fixture threw on its own duplicate replay, so it could never pass.
+
 <!-- atto-poc-roadmap-v1 -->
 ## Implementation roadmap
 

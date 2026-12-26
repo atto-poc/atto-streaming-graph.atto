@@ -1,66 +1,65 @@
-// evidence.atto — status ledger for the streaming graph PoC.
-// Design fixture: an .atto-shaped record of what is planned vs executed,
-// per the README acceptance rules. Zero-step CI is NOT_EXECUTED; this file
-// is intent and tracking, not proof.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Status ledger: what is planned vs executed, per the README acceptance rules.
+// Zero-step CI is NOT_EXECUTED. This file is tracking, not proof.
 //
-// Status vocabulary (README): planned | implemented | executed |
-// host-only | unsupported | NOT_EXECUTED.
+// Correction: the previous ledger's match had arms only for Executed and
+// NotExecuted, so it was not exhaustive; the pattern below is total.
 
-define enum EvidenceStatus as
+import stdio from std.io;
+
+define pub enum EvidenceStatus as
   Planned
-  Implemented
-  Executed
+  Implemented        // source exists; nothing about execution
+  Executed           // requires a runner receipt for an exact SHA
   HostOnly
   Unsupported
   NotExecuted
 end
 
-define class EvidenceItem as
-  mut string subject = "";
-  mut EvidenceStatus status = EvidenceStatus.Planned;
-
-  constructor(string subject, EvidenceStatus state) {
-    set self.subject <- subject;
-    set self.status <- state;
-  }
+define pub struct EvidenceItem as
+  string subject;
+  EvidenceStatus status;
+  Option<string> receipt;
 end
 
-pub fnc ledger(): Array<EvidenceItem> {
-  let mut Array<EvidenceItem> items = new Array<EvidenceItem>();
-  items.add(new EvidenceItem("domain model (src/graph_domain.atto)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("operator actors + supervisor (src/operators.atto)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("bounded channels + backpressure ledger (src/adapters.atto)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("entry point demo (src/main.atto)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("scenario fixture (tests/scenarios/)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("formal obligations I1-I5 (formal/)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("1000-update pinned workload (bench/)", EvidenceStatus.Implemented));
-  items.add(new EvidenceItem("guest execution + runner receipts", EvidenceStatus.NotExecuted));
-  items.add(new EvidenceItem("p50/p95/p99 latency on pinned workloads", EvidenceStatus.NotExecuted));
-  items.add(new EvidenceItem("Forge / SMT discharge of I1-I3", EvidenceStatus.Planned));
-  items.add(new EvidenceItem("persistence + interruption recovery", EvidenceStatus.Planned));
-  return items;
+fnc item(string subject, EvidenceStatus status) -> EvidenceItem {
+  ^ EvidenceItem(:subject, :status, receipt: None);
 }
 
-pub fnc main(): int {
-  let Array<EvidenceItem> items = ledger();
-  if items.size < 11 do
-    throw! new Error("ledger size");
-  fi
-  // Every item is at least Planned; nothing claims Executed without a run.
-  let int i = 0;
-  while i < items.size; do
-    let EvidenceItem item = items.get(i);
-    do match<void> item.status over
-      on EvidenceStatus.Executed -> {
-        // Requires a runner receipt; none recorded yet for this PoC.
-        throw! new Error("Executed claimed without receipt: " + item.subject);
-      }
-      on EvidenceStatus.NotExecuted -> {
-        // Allowed: honest zero-step marker.
-      }
-    end
-    set i <- i + 1;
+pub fnc ledger() -> List<EvidenceItem> {
+  ^ [
+    item("domain + versioned adjacency (src/graph_domain.atto)", EvidenceStatus.Implemented),
+    item("independent batch oracle (src/oracle.atto)", EvidenceStatus.Implemented),
+    item("sharded actor pipeline with in-band barriers (src/operators.atto)", EvidenceStatus.Implemented),
+    item("bounded channels, exact park accounting (src/adapters.atto)", EvidenceStatus.Implemented),
+    item("entry point demo (src/main.atto)", EvidenceStatus.Implemented),
+    item("scenario fixture (tests/scenarios/)", EvidenceStatus.Implemented),
+    item("formal obligations I1-I5 as seeded properties (formal/)", EvidenceStatus.Implemented),
+    item("1000-update workload, checkpoint every 100 (bench/)", EvidenceStatus.Implemented),
+    item("guest execution on any backend", EvidenceStatus.NotExecuted),
+    item("p50/p95/p99 latency, allocations, peak memory", EvidenceStatus.NotExecuted),
+    item("SMT / bounded model check of I1-I3", EvidenceStatus.Planned),
+    item("persistence + interruption recovery", EvidenceStatus.Planned)
+  ];
+}
+
+pub fnc main() -> int {
+  for entry in ledger() do
+    val ok = match<bool> entry over
+      // Executed without a receipt is a false claim.
+      on {status: EvidenceStatus.Executed, receipt: None} -> false,
+      on {status: EvidenceStatus.Executed, receipt: Some(_)} -> true,
+      on {status: EvidenceStatus.Implemented} -> true,
+      on {status: EvidenceStatus.Planned} -> true,
+      on {status: EvidenceStatus.HostOnly} -> true,
+      on {status: EvidenceStatus.Unsupported} -> true,
+      on {status: EvidenceStatus.NotExecuted} -> true
+    end;
+    unless ok {
+      stdio.err << "Executed claimed without receipt: ${entry.subject}";
+      ^ 1;
+    }
   done
-  stdio.stdout.println("PASS evidence-ledger");
-  return 0;
+  stdio.out << "PASS evidence-ledger";
+  ^ 0;
 }

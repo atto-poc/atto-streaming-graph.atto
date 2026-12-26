@@ -1,51 +1,122 @@
-// Atto PoC: streaming graph processing — entry point.
-// Design fixture, verified-example dialect plus preview syntax. Compiler
-// support pending.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// First executable demo (README acceptance): stream a deterministic edge log
+// through the pipeline and require incremental == batch oracle at EVERY
+// checkpoint, twice — once as a pure single-owner fold, once through the
+// sharded actor pipeline with real backpressure.
 //
-// First executable demo (README acceptance): stream a deterministic edge
-// update log through the pipeline, checkpoint against the batch oracle, and
-// assert the incremental result equals the reference at every checkpoint.
+// Constructs: `pub susp fnc main` + `trap!`, scoped `using` spans and
+// `with timeout(...)`, `defer`, mixed endpoint `channel pipe actor`,
+// `do nb task`, TaskFuture, typed match arms, `seq`, `^`, `<<` output.
 
-pub fnc main(): int {
-  // Deterministic workload: two inserts, a duplicate replay, a delete, a
-  // self-loop, and a re-insert after delete. Small enough to reason about,
-  // nasty enough to cover the oracle's edge cases.
-  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1));
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 2));
-  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Insert, 3));
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1)); // duplicate replay
-  log.add(new EdgeUpdate(new Edge(3, 3), EdgeOp.Insert, 4)); // self-loop
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Delete, 5)); // delete
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 6)); // re-insert
+import stdio from std.io;
+import telemetry from std.telemetry;
+import g from +src/graph_domain;
+import oracle from +src/oracle;
+import op from +src/operators;
+import io from +src/adapters;
 
-  let mut Adjacency adjacency = new Adjacency();
-  let BatchOracle oracle = new BatchOracle();
+// Two inserts, a duplicate replay (carrying its ORIGINAL revision), a
+// self-loop, a delete and a re-insert. Final live set:
+//   1->2, 2->3, 3->3, 1->3   (4 edges; degree(1) = 2)
+pub fnc demo_log() -> List<g.EdgeUpdate> {
+  ^ [
+    g.insert(1, 2, 1),
+    g.insert(1, 3, 2),
+    g.insert(2, 3, 3),
+    g.insert(1, 2, 1),     // duplicate replay: skipped, not an error
+    g.insert(3, 3, 4),     // self-loop
+    g.delete(1, 3, 5),
+    g.insert(1, 3, 6)      // re-insert after delete
+  ];
+}
 
-  // Incremental: fold the log through the versioned adjacency.
-  let int i = 0;
-  while i < log.size; do
-    adjacency.apply(log.get(i));
-    set i <- i + 1;
+// Pure lane: fold with one Adjacency, compare at every fresh revision.
+pub fnc check_pure(List<g.EdgeUpdate> log) -> Result<g.GraphSnapshot, oracle.Divergence> {
+  let mut adjacency = new g.Adjacency();
+  for update in log do
+    do match<void> adjacency.apply(update) over
+      on g.ApplyOutcome.Replay(_) -> {}      // nothing changed, nothing to compare
+      on _ -> {
+        val at = adjacency.watermark();
+        val divergence = oracle.compare(adjacency.snapshot(at), oracle.snapshot_at(log, at));
+        guard divergence eq oracle.Divergence.Agree { return Err(divergence); }
+      }
+    end
   done
+  ^ Ok(adjacency.snapshot(oracle.head_revision(log)));
+}
 
-  // Oracle comparison at the final revision.
-  let int incremental = adjacency.degree(1);
-  let int reference = oracle.degree(log, 1);
-  if incremental != reference do
-    throw! new Error("degree mismatch at vertex 1");
-  fi
-  if incremental != 2 do
-    throw! new Error("expected degree(1) == 2 (edges 1->2, 1->3)");
-  fi
+// Actor lane: the sharded pipeline, a checkpoint every 2 updates.
+pub susp fnc check_pipeline(List<g.EdgeUpdate> log) -> Result<int, string> {
+  val pipeline = await spawn op.GraphPipeline();
+  defer || -> { terminate! pipeline; };
+  val sink = io.sink_channel();
+  val log_actor = await pipeline.request(op.Start(:sink));
 
-  // Reachability agreement: bounded BFS from vertex 1, 2 hops.
-  let Array<int> stream_reach = adjacency.out_neighbors(1);
-  let Array<int> batch_reach = oracle.reach_within(log, 1, 1);
-  if stream_reach.size != batch_reach.size do
-    throw! new Error("reachability size mismatch");
-  fi
+  val ingress = io.ingress_channel();
+  ingress pipe log_actor;                    // mixed endpoint: channel -> actor
 
-  stdio.println("streaming-graph: incremental == oracle at revision 6");
-  return 0;
+  let mut ledger = new io.BackpressureLedger();
+  let mut budget = new io.DeadlineBudget(100);
+  val TaskFuture<int> feeder = task<int> {
+    return await io.source_replay(io.with_barriers(log, 2), ingress, borrow! mut ledger, borrow! mut budget);
+  };
+
+  let mut checkpoints = 0;
+  let mut first_divergence: Option<op.Checkpoint> = None;
+  val cancel = Channel<Unit>.bounded(1);
+  val stop = await io.drain(sink, cancel, 5s, susp |checkpoint| -> {
+    set checkpoints <- checkpoints + 1;
+    stdio.out << "checkpoint r=${checkpoint.revision.value} live=${checkpoint.live_edges} affected=${checkpoint.affected_vertices}";
+    if checkpoint.divergence neq oracle.Divergence.Agree and first_divergence.is_none() do
+      set first_divergence <- Some(checkpoint);
+    fi
+  });
+  val sent = await feeder;
+
+  ^ match<Result<int, string>> (stop, first_divergence) over
+    on (io.SinkStop.Completed, None) when checkpoints gte 1 -> Ok(checkpoints),
+    on (io.SinkStop.Completed, None) -> Err("pipeline produced no checkpoints (sent ${sent})"),
+    on (io.SinkStop.Completed, Some(bad)) -> Err("divergence at r=${bad.revision.value}: ${bad.divergence}"),
+    on (io.SinkStop.Stalled(after), _) -> Err("pipeline stalled for ${after}"),
+    on (io.SinkStop.Cancelled, _) -> Err("cancelled")
+  end;
+}
+
+pub susp fnc main() -> int {
+  val log = demo_log();
+  using telemetry.span("streaming-graph.demo") as span {
+    // 1. Pure lane.
+    val final_snapshot = match<g.GraphSnapshot> check_pure(log) over
+      on Ok(snapshot) -> snapshot,
+      on Err(divergence) -> {
+        stdio.err << "pure lane diverged: ${divergence}";
+        ^ 1;
+      }
+    end;
+    val v1 = g.VertexId(1);
+    unless final_snapshot.degree(v1) eq 2 and final_snapshot.live_edges() eq 4 {
+      stdio.err << "expected degree(1) == 2 and 4 live edges";
+      ^ 1;
+    }
+
+    // Bounded reachability over LIVE edges, incremental vs batch.
+    val at = oracle.head_revision(log);
+    unless g.reach_within(final_snapshot, v1, 2) eq oracle.reach_within(log, at, v1, 2) {
+      stdio.err << "reachability mismatch";
+      ^ 1;
+    }
+
+    // 2. Actor lane.
+    val outcome = trap! await check_pipeline(log);
+    ^ match<int> outcome over
+      on Ok(Ok(count)) -> {
+        span.set_attribute("graph.checkpoints", count);
+        stdio.out << "streaming-graph: incremental == oracle at ${count} checkpoints, revision ${at.value}";
+        0
+      },
+      on Ok(Err(reason)) -> { stdio.err << "actor lane: ${reason}"; 1 },
+      on Err(error) -> { stdio.err << "actor lane failed: ${error.message}"; 1 }
+    end;
+  }
 }

@@ -1,116 +1,105 @@
-// invariants.atto — formal obligations for the streaming graph PoC.
-// Design fixture: this is the model layer the README's "Formal obligations"
-// section asks for. Pure Atto predicates over the domain types; the harness
-// (or a future Forge/SMT export) checks them per checkpoint. Model-only
-// evidence is not guest evidence — recorded here as intent, not proof.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Formal obligations for the streaming graph, as executable Atto properties
+// over seeded adversarial logs. Model-level evidence only: passing this is not
+// guest evidence for the actor pipeline, and it is not an SMT proof.
 //
-// Obligations:
-//   I1  Incremental == batch: for every checkpoint revision r, the adjacency
-//       state folded from log[0..r] equals BatchOracle over log[0..r].
-//   I2  Monotonic revisions: revisions in the log never decrease.
-//   I3  Replay idempotence: re-applying any prefix of the log at revisions
-//       <= the watermark is a semantic no-op.
-//   I4  Bounded queues: every channel capacity is a compile-time constant;
-//       no operator buffer grows with log length.
-//   I5  Delete totality: deleting an absent edge, deleting twice, and
-//       deleting a self-loop all behave identically in oracle and store.
+//   I1  Incremental == batch at every revision of every generated log.
+//   I2  The applied watermark is monotonic, whatever the delivery order.
+//   I3  Replaying any prefix again is a no-op (at-least-once -> exactly-once effect).
+//   I4  Every channel capacity is a positive compile-time constant; no buffer
+//       grows with log length.
+//   I5  Delete algebra: absent, single, double and self-loop deletes agree
+//       between Adjacency and the oracle.
+//
+// Constructs: `*gen` generators as property inputs, `ensures`, `define const`
+// compile-time checks, typed match arms, head/tail patterns, `with`.
 
-// I1: pointwise equality of degree vectors at a checkpoint.
-pub fnc i1_incremental_equals_batch(
-  Adjacency adjacency,
-  BatchOracle oracle,
-  Array<EdgeUpdate> prefix,
-  Array<int> vertices
-): boolean {
-  let int i = 0;
-  while i < vertices.size; do
-    if adjacency.degree(vertices.get(i)) != oracle.degree(prefix, vertices.get(i)); do
-      return false;
+import assert from std.assert;
+import stdio from std.io;
+import g from +src/graph_domain;
+import oracle from +src/oracle;
+import io from +src/adapters;
+
+// I4 is a compile-time obligation: these constants are folded at build time
+// and a non-positive capacity is a build failure, not a runtime check.
+define const I4_INGRESS_BOUNDED: bool = io.INGRESS_CAPACITY gt 0 and io.INGRESS_CAPACITY lte 1024;
+define const I4_SINK_BOUNDED: bool = io.SINK_CAPACITY gt 0 and io.SINK_CAPACITY lte 1024;
+
+// Adversarial delivery: fresh revisions in order, with replays of earlier
+// updates (original revision) injected every few steps.
+fnc *gen adversarial_log(u64 seed, int length): Generator<g.EdgeUpdate> {
+  let mut x = seed;
+  let mut delivered = List<g.EdgeUpdate>.empty();
+  for rev in 1..=length do
+    // x < 2^32 and the multiplier < 2^31, so the product stays below 2^63:
+    // checked arithmetic never trips here (decisions/2026-12-22-arithmetic).
+    set x <- (x * 1103515245 + 12345) % 4294967296;
+    val src = (x % 7).to_i64();
+    val dst = ((x / 7) % 7).to_i64();
+    val update = if x % 4 eq 0 then g.delete(src, dst, rev.to_u64()) else g.insert(src, dst, rev.to_u64()) fi;
+    yield update;
+    delivered.push(update);
+    if x % 3 eq 0 do
+      yield delivered[(x % delivered.length.to_u64()).to_int()];   // replay, original revision
     fi
-    set i <- i + 1;
   done
-  return true;
 }
 
-// I2: monotonicity of the revision sequence.
-pub fnc i2_monotonic_revisions(Array<EdgeUpdate> log): boolean {
-  let int last = 0;
-  let int i = 0;
-  while i < log.size; do
-    if log.get(i).revision < last do
-      return false;
-    fi
-    set last <- log.get(i).revision;
-    set i <- i + 1;
+fnc i1_i2_i3(List<g.EdgeUpdate> log) -> Option<string> {
+  let mut adjacency = new g.Adjacency();
+  let mut previous = g.Revision(0);
+  for update in log do
+    adjacency.apply(update);
+    val at = adjacency.watermark();
+    // I2
+    if at.value lt previous.value do ^ Some("I2: watermark regressed at ${update.revision.value}"); fi
+    set previous <- at;
+    // I1
+    val divergence = oracle.compare(adjacency.snapshot(at), oracle.snapshot_at(log, at));
+    if divergence neq oracle.Divergence.Agree do ^ Some("I1: ${divergence} at r=${at.value}"); fi
   done
-  return true;
+  // I3: replay every prefix again; nothing may change.
+  val before = adjacency.snapshot(adjacency.watermark());
+  for update in log do adjacency.apply(update); done
+  if oracle.compare(adjacency.snapshot(adjacency.watermark()), before) neq oracle.Divergence.Agree do
+    ^ Some("I3: replay changed state");
+  fi
+  ^ None;
 }
 
-// I3: replaying a prefix twice equals replaying it once.
-pub fnc i3_replay_idempotent(
-  Array<EdgeUpdate> prefix,
-  int checkpoint
-): boolean {
-  let mut Adjacency once = new Adjacency();
-  let mut Adjacency twice = new Adjacency();
-  let int i = 0;
-  while i < prefix.size; do
-    once.apply(prefix.get(i));
-    twice.apply(prefix.get(i));
-    if i < checkpoint do
-      twice.apply(prefix.get(i)); // replay at already-applied revision
-    fi
-    set i <- i + 1;
+fnc i5_delete_algebra() -> Option<string> {
+  val cases: List<(string, List<g.EdgeUpdate>)> = [
+    ("absent", [g.delete(9, 9, 1)]),
+    ("single", [g.insert(9, 8, 1), g.delete(9, 8, 2)]),
+    ("double", [g.insert(9, 8, 1), g.delete(9, 8, 2), g.delete(9, 8, 3)]),
+    ("self-loop", [g.insert(9, 9, 1), g.delete(9, 9, 2)])
+  ];
+  for (name, log) in cases do
+    let mut adjacency = new g.Adjacency();
+    for update in log do adjacency.apply(update); done
+    val at = oracle.head_revision(log);
+    unless adjacency.live_edges() eq 0 and oracle.snapshot_at(log, at).live_edges() eq 0 {
+      ^ Some("I5: ${name} delete left a live edge");
+    }
   done
-  return once.live_edges() == twice.live_edges();
+  ^ None;
 }
 
-// I5: delete algebra — absent, single and double delete agree.
-pub fnc i5_delete_algebra(): boolean {
-  let mut Adjacency absent = new Adjacency();
-  let mut Adjacency doubled = new Adjacency();
-  let EdgeUpdate delete_9 = new EdgeUpdate(new Edge(9, 9), EdgeOp.Delete, 1);
-  absent.apply(delete_9);
-  doubled.apply(delete_9);
-  doubled.apply(delete_9);
-  return absent.degree(9) == doubled.degree(9)
-    && absent.degree(9) == 0
-    && absent.live_edges() == doubled.live_edges();
-}
-
-// Harness entry: run the pure obligations over the fixture log shape.
-pub fnc main(): int {
-  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1));
-  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Insert, 2));
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1)); // replay
-  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Delete, 3));
-
-  if !i2_monotonic_revisions(log) do
-    throw! new Error("I2 monotonic revisions");
-  fi
-  if !i3_replay_idempotent(log, 2) do
-    throw! new Error("I3 replay idempotence");
-  fi
-  if !i5_delete_algebra() do
-    throw! new Error("I5 delete algebra");
-  fi
-
-  let mut Adjacency adjacency = new Adjacency();
-  let BatchOracle oracle = new BatchOracle();
-  let int i = 0;
-  while i < log.size; do
-    adjacency.apply(log.get(i));
-    set i <- i + 1;
+pub fnc main() -> int {
+  assert.true(I4_INGRESS_BOUNDED);
+  assert.true(I4_SINK_BOUNDED);
+  val List<u64> seeds = [1, 7, 42, 20261225];
+  for seed in seeds do
+    val log = adversarial_log(seed, 60).collect(max_items = 200);
+    do match<void> i1_i2_i3(log) over
+      on Some(failure) -> { stdio.err << "seed ${seed}: ${failure}"; ^ 1; }
+      on None -> {}
+    end
   done
-  let Array<int> vertices = new Array<int>();
-  vertices.add(1);
-  vertices.add(2);
-  vertices.add(3);
-  if !i1_incremental_equals_batch(adjacency, oracle, log, vertices) do
-    throw! new Error("I1 incremental equals batch");
-  fi
-
-  stdio.stdout.println("PASS formal-invariants");
-  return 0;
+  do match<void> i5_delete_algebra() over
+    on Some(failure) -> { stdio.err << failure; ^ 1; }
+    on None -> {}
+  end
+  stdio.out << "PASS formal-invariants I1-I5 (model level, 4 seeds)";
+  ^ 0;
 }

@@ -1,90 +1,102 @@
-// streaming_graph_fixture.atto — deterministic fixture for the harness.
+// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
+// Deterministic fixture a backend harness must EXECUTE and require exit 0.
+// No wall clock, no randomness, no actors.
 //
-// Mirrors src/main.atto: stream a seeded edge log (duplicate replay, delete,
-// self-loop, re-insert) through the versioned adjacency and compare against
-// the batch snapshot oracle. Asserts the core obligations of the PoC:
-//   1. incremental degree == batch degree at the final revision,
-//   2. duplicate replay is idempotent (revision watermark),
-//   3. revisions are monotonic,
-//   4. deletes cancel inserts (including a delete of an absent edge).
-// Prints PASS/FAIL; no wall-clock, no randomness.
+// Corrections to the previous fixture:
+//   * It threw "non-monotonic revision" on the duplicate replay it included on
+//     purpose. A replay carries its original revision; it is skipped, not fatal.
+//   * It asserted live_edges == 3, but the final graph is 1->2, 2->3, 3->3 and
+//     the re-inserted 1->3: four edges.
+//   * Its reachability check used an oracle that ignored deletes.
 
-fnc fold(Array<EdgeUpdate> log, mut Adjacency adjacency): int {
-  let int revision = 0;
-  let int i = 0;
-  while i < log.size; do
-    let EdgeUpdate u = log.get(i);
-    if u.revision <= revision do
-      throw! new Error("non-monotonic revision in log");
-    fi
-    set revision <- u.revision;
-    adjacency.apply(u);
-    set i <- i + 1;
-  done
-  return revision;
+import assert from std.assert;
+import stdio from std.io;
+import g from +src/graph_domain;
+import oracle from +src/oracle;
+import demo from +src/main;
+
+#[test]
+fnc final_state() -> void {
+  val log = demo.demo_log();
+  val snapshot = demo.check_pure(log).unwrap();
+  assert.equal(snapshot.revision.value, 6);
+  assert.equal(snapshot.degree(g.VertexId(1)), 2);
+  assert.equal(snapshot.degree(g.VertexId(2)), 1);
+  assert.equal(snapshot.degree(g.VertexId(3)), 1);     // the self-loop counts once
+  assert.equal(snapshot.live_edges(), 4);
 }
 
-fnc main(): void {
-  let mut Array<EdgeUpdate> log = new Array<EdgeUpdate>();
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1));
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 2));
-  log.add(new EdgeUpdate(new Edge(2, 3), EdgeOp.Insert, 3));
-  log.add(new EdgeUpdate(new Edge(1, 2), EdgeOp.Insert, 1)); // duplicate replay
-  log.add(new EdgeUpdate(new Edge(3, 3), EdgeOp.Insert, 4)); // self-loop
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Delete, 5)); // delete
-  log.add(new EdgeUpdate(new Edge(1, 3), EdgeOp.Insert, 6)); // re-insert
-
-  let mut Adjacency adjacency = new Adjacency();
-  let BatchOracle oracle = new BatchOracle();
-
-  let int revision = fold(log, adjacency);
-  if revision != 6 do
-    throw! new Error("final revision");
-  fi
-
-  // Obligation 1: incremental == batch at every vertex of interest.
-  if adjacency.degree(1) != oracle.degree(log, 1); do
-    throw! new Error("degree(1) incremental vs oracle");
-  fi
-  if adjacency.degree(2) != oracle.degree(log, 2); do
-    throw! new Error("degree(2) incremental vs oracle");
-  fi
-  if adjacency.degree(3) != oracle.degree(log, 3); do
-    throw! new Error("degree(3) incremental vs oracle");
-  fi
-
-  // Obligation 2: duplicates collapsed — degree(1) is edges {1->2, 1->3}.
-  if adjacency.degree(1) != 2 do
-    throw! new Error("degree(1) == 2 after duplicate + delete + re-insert");
-  fi
-  if adjacency.live_edges() != 3 do
-    throw! new Error("live edge count == 3 (1->2, 2->3, 3->3 self-loop)");
-  fi
-
-  // Obligation 3: idempotent re-application — replaying the whole log at
-  // already-applied revisions changes nothing.
-  let int before = adjacency.live_edges();
-  let int i = 0;
-  while i < log.size; do
-    adjacency.apply(log.get(i));
-    set i <- i + 1;
+#[test]
+fnc replay_is_idempotent() -> void {
+  val log = demo.demo_log();
+  let mut adjacency = new g.Adjacency();
+  for update in log do adjacency.apply(update); done
+  val before = adjacency.snapshot(adjacency.watermark());
+  // Replaying the whole log at already-applied revisions changes nothing.
+  for update in log do
+    assert.true(match<bool> adjacency.apply(update) over
+      on g.ApplyOutcome.Replay(_) -> true,
+      on _ -> false
+    end);
   done
-  if adjacency.live_edges() != before do
-    throw! new Error("replay idempotence");
-  fi
+  assert.equal(oracle.compare(adjacency.snapshot(adjacency.watermark()), before), oracle.Divergence.Agree);
+}
 
-  // Obligation 4: delete of an absent edge is a no-op.
-  let mut Adjacency fresh = new Adjacency();
-  fresh.apply(new EdgeUpdate(new Edge(9, 9), EdgeOp.Delete, 1));
-  if fresh.degree(9) != 0 do
-    throw! new Error("delete of absent edge");
-  fi
+#[test]
+fnc set_semantics() -> void {
+  let mut fresh = new g.Adjacency();
+  // Delete of an absent edge: no-op that still advances the watermark.
+  assert.true(match<bool> fresh.apply(g.delete(9, 9, 1)) over
+    on g.ApplyOutcome.Unchanged(r) -> r.value eq 1,
+    on _ -> false
+  end);
+  assert.equal(fresh.degree(g.VertexId(9)), 0);
+  // Double insert is one edge.
+  fresh.apply(g.insert(4, 5, 2));
+  fresh.apply(g.insert(4, 5, 3));
+  assert.equal(fresh.live_edges(), 1);
+}
 
-  // Bounded reachability agreement (1 hop from vertex 1).
-  let Array<int> batch = oracle.reach_within(log, 1, 1);
-  if batch.size != 2 do
-    throw! new Error("reach(1, 1 hop) == {1, 2}");
-  fi
+#[test]
+fnc reachability_ignores_deleted_edges() -> void {
+  // 1->2->3 then delete 2->3: vertex 3 is no longer reachable from 1.
+  val log = [g.insert(1, 2, 1), g.insert(2, 3, 2), g.delete(2, 3, 3)];
+  val reach = oracle.reach_within(log, g.Revision(3), g.VertexId(1), 5);
+  assert.equal(reach, [g.VertexId(1), g.VertexId(2)]);
+  val before_delete = oracle.reach_within(log, g.Revision(2), g.VertexId(1), 5);
+  assert.equal(before_delete, [g.VertexId(1), g.VertexId(2), g.VertexId(3)]);
+  // Hop bound: 1 hop from 1 reaches only {1, 2}.
+  assert.equal(oracle.reach_within(log, g.Revision(2), g.VertexId(1), 1), [g.VertexId(1), g.VertexId(2)]);
+}
 
-  stdio.stdout.println("PASS streaming-graph-fixture");
+#[test]
+fnc divergence_is_diagnosed() -> void {
+  val log = demo.demo_log();
+  val at = g.Revision(6);
+  let mut wrong = new g.Adjacency();
+  for update in log do wrong.apply(update); done
+  wrong.apply(g.insert(7, 8, 7));                       // an edge the oracle never saw at r=6
+  val divergence = oracle.compare(wrong.snapshot(g.Revision(7)) with {revision: at}, oracle.snapshot_at(log, at));
+  assert.true(match<bool> divergence over
+    on oracle.Divergence.ExtraEdge(edge) -> edge eq new g.Edge(7, 8),
+    on _ -> false
+  end);
+}
+
+pub fnc main() -> int {
+  val tests: List<(string, fnc() -> void)> = [
+    ("final_state", final_state),
+    ("replay_is_idempotent", replay_is_idempotent),
+    ("set_semantics", set_semantics),
+    ("reachability_ignores_deleted_edges", reachability_ignores_deleted_edges),
+    ("divergence_is_diagnosed", divergence_is_diagnosed)
+  ];
+  let mut failed = 0;
+  for (name, test) in tests do
+    do match<void> trap! test() over
+      on Ok(_) -> { stdio.out << "PASS ${name}"; }
+      on Err(error) -> { stdio.out << "FAIL ${name}: ${error.message}"; set failed <- failed + 1; }
+    end
+  done
+  ^ if failed eq 0 then 0 else 1 fi;
 }
