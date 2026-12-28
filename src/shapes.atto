@@ -1,0 +1,99 @@
+// TIP TARGET SOURCE — atto-spec main (2026-12-26). NOT compiler-verified.
+// Graph shapes and windowed statistics: a fixed-size adjacency tile, typed
+// edge-weight functions, a records feed of checkpoint summaries, and a
+// sliding window that hands owned copies to the reporting side.
+//
+// Constructs exercised here (feature-coverage gate, atto-poc-conformance):
+// const generics, Fnc<R, Params> callable types, Tuple[...] types, define
+// type aliases, define record, define topic, rebind formals, set x++,
+// copy!!, ownership bang intrinsics and lt! lifetime relations.
+
+import actors from std.actors;
+import g from +src/graph_domain;
+
+define pub type Weight = i64;
+define pub type EdgeKey = Tuple[g.VertexId, g.VertexId];
+
+// A dense W-by-W tile of the adjacency, sized at compile time, for the
+// hot neighbourhood of a vertex.
+define pub struct Tile<const usize W> as
+  Array<bool, W * W> bits;
+end
+
+pub fnc tile_of<const usize W>(g.GraphSnapshot graph, i64 origin) -> Tile<W> {
+  let mut bits = Array<bool, W * W>.filled(false);
+  for edge in graph.edges do
+    val row = edge.src.value - origin;
+    val col = edge.dst.value - origin;
+    if row gte 0 and row lt W and col gte 0 and col lt W do
+      bits.set(row * W + col, true);
+    fi
+  done
+  ^ Tile<W>(:bits);
+}
+
+// Edge weights are plain callable values: Fnc<Result, Params>.
+define pub const UNIT: Fnc<Weight, EdgeKey> = |EdgeKey key| -> 1;
+
+// Returns the total weight and how many edges carried any weight at all.
+pub fnc total_weight(List<EdgeKey> edges, Fnc<Weight, EdgeKey> weigh) -> (Weight, int) {
+  let mut total: Weight = 0;
+  let mut weighted = 0;
+  for key in edges do
+    val w = weigh(key);
+    set total += w;
+    if w gt 0 do set weighted++; fi
+  done
+  ^ (total, weighted);
+}
+
+// --- checkpoint summaries as records on a topic --------------------------------------------
+
+define record CheckpointSummary as {
+  int revision;
+  int live_edges;
+  int affected;
+}
+
+define topic Summaries as
+  payload: CheckpointSummary;
+  partitions: 1;
+end
+
+pub fnc publish_summary(CheckpointSummary summary) -> void {
+  val topic = actors.group("graph").topic<CheckpointSummary>("summaries");
+  // Readers get their own deep copy; the window keeps its original.
+  topic.try_publish(copy!! summary).or_throw();
+}
+
+// --- sliding window with a rebind formal ---------------------------------------------------
+
+define pub struct Window as
+  List<CheckpointSummary> items;
+  int capacity;
+end
+
+// `rebind` replaces the local view of the window; the caller's binding is
+// untouched (language/implicit-argument-borrow-v1.md).
+pub fnc push(rebind Window window, CheckpointSummary next) -> Window {
+  if window.items.length eq window.capacity do
+    set window <- window with {items: window.items.slice(1, window.items.length)};
+  fi
+  set window <- window with {items: [...window.items, next]};
+  ^ window;
+}
+
+// The newest summary is borrowed from the window; `lt!` states that the
+// result lives no longer than the window it came from
+// (spec/27-inferred-lifetimes.md).
+pub fnc newest(Window window) -> Option<CheckpointSummary> {
+  lt!(window, result);
+  ^ window.items.last();
+}
+
+// Pinned scratch space for the tile builder: it must not move while a
+// vectorised scan holds raw positions into it.
+pub fnc scratch_tile() -> Tile<8> {
+  val tile = Tile<8>(bits: Array<bool, 64>.filled(false));
+  ^ pin! tile;
+}

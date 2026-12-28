@@ -59,7 +59,7 @@ pub susp fnc check_pipeline(List<g.EdgeUpdate> log) -> Result<int, string> {
   let mut ledger = new io.BackpressureLedger();
   let mut budget = new io.DeadlineBudget(100);
   val TaskFuture<int> feeder = task<int> {
-    return await io.source_replay(io.with_barriers(log, 2), ingress, borrow! mut ledger, borrow! mut budget);
+    return await io.source_replay(io.with_barriers(log, 2), ingress, mut ledger, mut budget);
   };
 
   let mut checkpoints = 0;
@@ -85,7 +85,7 @@ pub susp fnc check_pipeline(List<g.EdgeUpdate> log) -> Result<int, string> {
 
 pub susp fnc main() -> int {
   val log = demo_log();
-  using telemetry.span("streaming-graph.demo") as span {
+  using telemetry.span("streaming-graph.demo") as mut @span {
     // 1. Pure lane.
     val final_snapshot = match<g.GraphSnapshot> check_pure(log) over
       on Ok(snapshot) -> snapshot,
@@ -113,7 +113,7 @@ pub susp fnc main() -> int {
       on Ok(Ok(count)) -> {
         span.set_attribute("graph.checkpoints", count);
         stdio.out << "streaming-graph: incremental == oracle at ${count} checkpoints, revision ${at.value}";
-        0
+        ^ 0
       },
       on Ok(Err(reason)) -> { stdio.err << "actor lane: ${reason}"; 1 },
       on Err(error) -> { stdio.err << "actor lane failed: ${error.message}"; 1 }

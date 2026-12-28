@@ -94,7 +94,7 @@ pub fnc run_pure(List<g.EdgeUpdate> log) -> Result<BenchReport, string> {
 }
 
 pub susp fnc main() -> int {
-  using telemetry.span("streaming-graph.bench") as span {
+  using telemetry.span("streaming-graph.bench") as mut @span {
     // The layout binding for EdgeLogColumns (SoA) is declared in
     // src/graph_domain.atto; how a collection opts into it is not yet
     // specified, so this binding uses the default layout.

@@ -92,7 +92,7 @@ define pub serial actor EdgeLog receives GraphItem | LogPrefix emits GraphItem a
             guard s.log.length lt MAX_RETAINED_LOG { raise! new LogFull(MAX_RETAINED_LOG); }
             s.high_water = update.revision;
             s.log.push(update);
-            true
+            ^ true
           fi
         });
         if fresh do emit(item); fi
@@ -210,7 +210,7 @@ define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
             val taken = s.pending.remove(snapshot.revision.value).unwrap();
             val touched = s.affected.length;
             s.affected = Set.empty();
-            Some((taken, touched, s.log))
+            ^ Some((taken, touched, s.log))
           else
             None
           fi
@@ -218,7 +218,7 @@ define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
         // The awaits run OUTSIDE the guard: no state loan crosses suspension.
         do match<void> ready over
           on Some((parts, touched, log)) -> {
-            using telemetry.span("graph.checkpoint") as span {
+            using telemetry.span("graph.checkpoint") as mut @span {
               val at = snapshot.revision;
               val incremental = g.merge(at, parts);
               val (prefix, duplicates) = await log.request(LogPrefix(:at));
