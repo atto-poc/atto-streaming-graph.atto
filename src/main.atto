@@ -22,13 +22,14 @@ define class Compare implements UnaryRequest<int> as
  pub val Array<int> edges;
 end
 
+fnc rem(int value, int divisor) -> int { return value - (value / divisor) * divisor; }
 fnc key(int src, int dst) -> int { return src * 1000000 + dst + 1; }
 fnc magnitude(int edge) -> int {
  if edge < 0 do return 0 - edge; fi
  return edge;
 }
 fnc source(int edge) -> int { return (magnitude(edge) - 1) / 1000000; }
-fnc target(int edge) -> int { return (magnitude(edge) - 1) % 1000000; }
+fnc target(int edge) -> int { return rem(magnitude(edge) - 1, 1000000); }
 fnc contains(borrow! Array<int> values, int value) -> bool {
  for (const candidate of values) {
   if candidate == value do return true; fi
@@ -178,7 +179,7 @@ define serial actor EdgeLog receives Update | Snapshot sends int | Array<int> as
 end
 define serial actor ShardRouter receives Update sends int as
  receive(ActorMail<Update> mail): void {
-  mail.respond_with(source(mail.value.edge) % 4).unwrap();
+  mail.respond_with(rem(source(mail.value.edge), 4)).unwrap();
  }
 end
 define serial actor VertexShard receives Update | Snapshot sends int | Array<int> as
@@ -194,7 +195,7 @@ define serial actor VertexShard receives Update | Snapshot sends int | Array<int
   do match<void> mail.value over
    is Update as request -> {
     val int affected = self.handle_state(critical-write |s| -> {
-     if source(request.edge) % 4 != s.shard do throw! new Error("misrouted edge"); fi
+     if rem(source(request.edge), 4) != s.shard do throw! new Error("misrouted edge"); fi
      return apply(borrow! mut s.edges, request.edge);
     });
     mail.respond_with(affected).unwrap();
@@ -321,7 +322,7 @@ fnc number(int value) -> String {
  let int remaining = value;
  if remaining == 0 do digits.add(48); fi
  while remaining > 0 do
-  digits.add(48 + remaining % 10);
+  digits.add(48 + rem(remaining, 10));
   set remaining <- remaining / 10;
  done
  val mut Array<int> ordered = new Array<int>();
@@ -349,7 +350,7 @@ fnc pure(borrow! Array<int> deliveries, int every) -> int {
    set watermark <- revision;
    prefix.add(operation);
    set affected <- affected + apply(borrow! mut adjacency, operation);
-   if revision % every == 0 do
+   if rem(revision, every) == 0 do
     val snapshot = compact(borrow! adjacency);
     val int retained = verify(borrow! prefix, borrow! snapshot);
     report("pure", revision, retained, affected);
@@ -391,7 +392,7 @@ susp fnc pipeline(borrow! Array<int> deliveries, int every, int checkpoints) -> 
   set blocked <- blocked + await push(ingress, new Item(0, revision, edge));
   if revision > watermark do
    set watermark <- revision;
-   if revision % every == 0 do
+   if rem(revision, every) == 0 do
     set blocked <- blocked + await push(ingress, new Item(1, revision, 0));
     val int acknowledged = readch ack;
     if acknowledged != revision do throw! new Error("checkpoint acknowledgment"); fi
@@ -443,23 +444,23 @@ fnc seeded() -> Array<int> {
  while revision < 1000 do
   let bool replay = false;
   if revision > 0 do
-   set state <- (state * 1103515245 + 12345) % 2147483647;
-   set replay <- state % 10 == 0;
+   set state <- rem(state * 1103515245 + 12345, 2147483647);
+   set replay <- rem(state, 10) == 0;
   fi
   if replay do
-   set state <- (state * 1103515245 + 12345) % 2147483647;
-   val int old = state % revision;
+   set state <- rem(state * 1103515245 + 12345, 2147483647);
+   val int old = rem(state, revision);
    log.add(old + 1);
    log.add(fresh.get(old));
   else
    set revision <- revision + 1;
-   set state <- (state * 1103515245 + 12345) % 2147483647;
-   val int src = state % 50;
-   set state <- (state * 1103515245 + 12345) % 2147483647;
-   val int dst = state % 50;
-   set state <- (state * 1103515245 + 12345) % 2147483647;
+   set state <- rem(state * 1103515245 + 12345, 2147483647);
+   val int src = rem(state, 50);
+   set state <- rem(state * 1103515245 + 12345, 2147483647);
+   val int dst = rem(state, 50);
+   set state <- rem(state * 1103515245 + 12345, 2147483647);
    let int operation = key(src, dst);
-   if state % 4 == 0 do set operation <- 0 - operation; fi
+   if rem(state, 4) == 0 do set operation <- 0 - operation; fi
    fresh.add(operation);
    log.add(revision);
    log.add(operation);
