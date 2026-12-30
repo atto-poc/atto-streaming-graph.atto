@@ -225,7 +225,6 @@ susp fnc push(Channel<Item> channel, take! Item item) -> int {
   },
   on Closed(recovered) -> { throw! new Error("channel closed"); }
  end;
- return 0;
 }
 susp fnc log_stage(ActorRef<EdgeLog> log, Channel<Item> input, Channel<Item> route) -> int {
  let int blocked = 0;
