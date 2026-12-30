@@ -26,6 +26,17 @@ passed 29 independent checkpoint rows at one and four root carriers.
 See [native parity and performance](docs/NATIVE_PARITY.md).
 
 <!-- atto-poc-roadmap-v1 -->
+## Borrowing from two owners
+
+[Checkpoint visibility](src/checkpoint_view.atto) reads the previous snapshot while a shard
+lags, then the pending snapshot once both shards reach the barrier. The two arguments and
+result share `lt=snapshot`. Only the edge count leaves the read. The guest exits with `17`,
+the change in visible edge count.
+
+Run this standalone example with a compiler that supports the
+[named lifetime syntax](https://github.com/atto-lang/atto-spec/blob/6c0d0d0c635c2bd10efd3206b806289c95d13928/spec/27-inferred-lifetimes.md).
+The `lt!` binder is part of the signature. Ordinary calls infer their loans.
+
 ## Implementation roadmap
 
 Proposed work, not verified functionality. Preserve existing evidence and holds.

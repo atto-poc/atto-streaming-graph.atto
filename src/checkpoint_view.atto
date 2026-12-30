@@ -1,0 +1,30 @@
+// The next barrier becomes visible after both shards acknowledge it.
+// The checkpointer owns both snapshots. Only the edge count leaves the read.
+define class Checkpoint as
+  pub val int revision;
+  pub val int edges;
+end
+
+fnc visible_at<lt! snapshot>(
+  bool committed,
+  Borrow<Checkpoint, lt=snapshot> pending,
+  Borrow<Checkpoint, lt=snapshot> previous
+) -> Borrow<Checkpoint, lt=snapshot> {
+  if committed do return pending; fi
+  return previous;
+}
+
+pub fnc main() -> int {
+  val previous = new Checkpoint(10, 31);
+  val pending = new Checkpoint(20, 48);
+  val left = 20;
+  val lagging = 10;
+  val caught_up = 20;
+  val bool ready = left >= pending.revision && lagging >= pending.revision;
+  val bool complete = left >= pending.revision && caught_up >= pending.revision;
+  val before = visible_at(ready, pending, previous).edges;
+  val after = visible_at(complete, pending, previous).edges;
+  if before neq previous.edges do return 1; fi
+  if after neq pending.edges do return 2; fi
+  return after - before;
+}
