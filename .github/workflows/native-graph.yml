@@ -1,0 +1,45 @@
+name: Native AOT streaming graph parity
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  graph:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: llvm
+            repository: atto-source.llvm
+            revision: f9fb340650eaef5031004d6e9a1599fd2ed3c4de
+            tree: 3ffe498bf2e7d5d606d8c15ed49a6a082828afc2
+          - backend: cranelift
+            repository: atto-source.cranelift
+            revision: c1472e167155148e1513a85f6d82dccc0c9c490a
+            tree: 68f326368e2fe6c3b6ac3e039d37faed1895c1c3
+          - backend: net
+            repository: atto-source.net
+            revision: a3f17e8062050947395c574ec4247b4f66ebaae2
+            tree: b7d9a256e08c842cb50b97b5a92ecf7f4f609ffb
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      BACKEND: ${{ matrix.backend }}
+      COMPILER_REPOSITORY: ${{ matrix.repository }}
+      COMPILER_REVISION: ${{ matrix.revision }}
+      COMPILER_TREE: ${{ matrix.tree }}
+      DEMO_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        if: matrix.backend == 'net'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compile and run actual source graph
+        run: bash tests/native-ci.sh
