@@ -1,10 +1,29 @@
 # atto-streaming-graph.atto
 
-Experimental AttoLang proof of concept. No executed evidence yet.
+Experimental AttoLang proof of concept. The actual source graph in
+`src/main.atto` executes locally on LLVM, Cranelift and .NET NativeAOT.
 
 ## Tip-of-spec source (2026-12-25, TARGET SOURCE)
 
-All `.atto` files target the tip of [atto-spec](https://github.com/atto-lang/atto-spec) (`79303cef`), including TARGET constructs no compiler accepts yet. **NOT_EXECUTED.** The demo runs a pure single-owner fold and a sharded actor pipeline (`EdgeLog -> ShardRouter -> VertexShard[N] -> Checkpointer`, with in-band checkpoint barriers and exact backpressure accounting). Both compare the incremental graph with an independent batch oracle at **every** checkpoint. [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md) maps each construct to its spec chapter and lists the bugs fixed in this pass. One example: the old fixture threw on its own duplicate replay, so it could never pass.
+The earlier design modules and benchmark target [atto-spec](https://github.com/atto-lang/atto-spec) (`79303cef`), including TARGET constructs no compiler accepts yet. **NOT_EXECUTED.** The demo runs a pure single-owner fold and a sharded actor pipeline (`EdgeLog -> ShardRouter -> VertexShard[N] -> Checkpointer`, with in-band checkpoint barriers and exact backpressure accounting). The current executable `src/main.atto` uses the same topology with four
+vertex shards and modern typed local channels. Both lanes compare the
+incremental graph with an independent batch oracle at **every** checkpoint. [docs/TIP_CONSTRUCTS.md](docs/TIP_CONSTRUCTS.md) maps each construct to its spec chapter and lists the bugs fixed in this pass. One example: the old fixture threw on its own duplicate replay, so it could never pass.
+
+## Executed native integration
+
+The modern entry point owns a sparse adjacency set and a separately
+computed last-operation batch oracle. The pure lane and four-shard actor
+lane verify exact edges, degrees, and bounded reachability. EdgeLog retains
+the fresh revision prefix; a checkpoint barrier reaches each shard in FIFO
+order. The producer waits for acknowledgement before admitting the next
+window. Full channel probes recover the original owner, and each retry
+transfers it once. All queues are bounded; the root joins seven tasks,
+checks all queues drained and retires all actors.
+
+The actual source runs the seven-delivery replay fixture and 1,000 seeded fresh
+updates (1,113 deliveries including replays). All three active AOT compilers
+passed 29 independent checkpoint rows at one and four root carriers.
+See [native parity and performance](docs/NATIVE_PARITY.md).
 
 <!-- atto-poc-roadmap-v1 -->
 ## Implementation roadmap
