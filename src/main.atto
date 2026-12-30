@@ -1,122 +1,478 @@
-// TIP TARGET SOURCE — atto-spec main @ 79303cef. NOT compiler-verified.
-// First executable demo (README acceptance): stream a deterministic edge log
-// through the pipeline and require incremental == batch oracle at EVERY
-// checkpoint, twice — once as a pure single-owner fold, once through the
-// sharded actor pipeline with real backpressure.
-//
-// Constructs: `pub susp fnc main` + `trap!`, scoped `using` spans and
-// `with timeout(...)`, `defer`, mixed endpoint `channel pipe actor`,
-// `do nb task`, TaskFuture, typed match arms, `seq`, `^`, `<<` output.
+// Source-owned sparse graph, bounded actor pipeline and independent batch oracle.
+define class Update implements UnaryRequest<int> as
+ pub val int revision;
+ pub val int edge;
+end
+define class Snapshot implements UnaryRequest<Array<int>> as
+ pub val int revision;
+end
+define class Item as
+ pub val int kind;
+ pub val int revision;
+ pub val int edge;
+end
+define class ShardEvent as
+ pub val int revision;
+ pub val int affected;
+ pub val Array<int> edges;
+end
+define class Compare implements UnaryRequest<int> as
+ pub val int revision;
+ pub val Array<int> prefix;
+ pub val Array<int> edges;
+end
 
-import stdio from std.io;
-import telemetry from std.telemetry;
-import g from +src/graph_domain;
-import oracle from +src/oracle;
-import op from +src/operators;
-import io from +src/adapters;
-
-// Two inserts, a duplicate replay (carrying its ORIGINAL revision), a
-// self-loop, a delete and a re-insert. Final live set:
-//   1->2, 2->3, 3->3, 1->3   (4 edges; degree(1) = 2)
-pub fnc demo_log() -> List<g.EdgeUpdate> {
-  ^ [
-    g.insert(1, 2, 1),
-    g.insert(1, 3, 2),
-    g.insert(2, 3, 3),
-    g.insert(1, 2, 1),     // duplicate replay: skipped, not an error
-    g.insert(3, 3, 4),     // self-loop
-    g.delete(1, 3, 5),
-    g.insert(1, 3, 6)      // re-insert after delete
-  ];
+fnc key(int src, int dst) -> int { return src * 1000000 + dst + 1; }
+fnc magnitude(int edge) -> int {
+ if edge < 0 do return 0 - edge; fi
+ return edge;
 }
-
-// Pure lane: fold with one Adjacency, compare at every fresh revision.
-pub fnc check_pure(List<g.EdgeUpdate> log) -> Result<g.GraphSnapshot, oracle.Divergence> {
-  let mut adjacency = new g.Adjacency();
-  for update in log do
-    do match<void> adjacency.apply(update) over
-      on g.ApplyOutcome.Replay(_) -> {}      // nothing changed, nothing to compare
-      on _ -> {
-        val at = adjacency.watermark();
-        val divergence = oracle.compare(adjacency.snapshot(at), oracle.snapshot_at(log, at));
-        guard divergence eq oracle.Divergence.Agree { return Err(divergence); }
-      }
-    end
-  done
-  ^ Ok(adjacency.snapshot(oracle.head_revision(log)));
+fnc source(int edge) -> int { return (magnitude(edge) - 1) / 1000000; }
+fnc target(int edge) -> int { return (magnitude(edge) - 1) % 1000000; }
+fnc contains(borrow! Array<int> values, int value) -> bool {
+ for (const candidate of values) {
+  if candidate == value do return true; fi
+ }
+ return false;
 }
-
-// Actor lane: the sharded pipeline, a checkpoint every 2 updates.
-pub susp fnc check_pipeline(List<g.EdgeUpdate> log) -> Result<int, string> {
-  val pipeline = await spawn op.GraphPipeline();
-  defer || -> { terminate! pipeline; };
-  val sink = io.sink_channel();
-  val log_actor = await pipeline.request(op.Start(:sink));
-
-  val ingress = io.ingress_channel();
-  ingress pipe log_actor;                    // mixed endpoint: channel -> actor
-
-  let mut ledger = new io.BackpressureLedger();
-  let mut budget = new io.DeadlineBudget(100);
-  val TaskFuture<int> feeder = task<int> {
-    return await io.source_replay(io.with_barriers(log, 2), ingress, mut ledger, mut budget);
-  };
-
-  let mut checkpoints = 0;
-  let mut first_divergence: Option<op.Checkpoint> = None;
-  val cancel = Channel<Unit>.bounded(1);
-  val stop = await io.drain(sink, cancel, 5s, susp |checkpoint| -> {
-    set checkpoints <- checkpoints + 1;
-    stdio.out << "checkpoint r=${checkpoint.revision.value} live=${checkpoint.live_edges} affected=${checkpoint.affected_vertices}";
-    if checkpoint.divergence neq oracle.Divergence.Agree and first_divergence.is_none() do
-      set first_divergence <- Some(checkpoint);
+fnc clone_values(borrow! Array<int> values) -> Array<int> {
+ val mut Array<int> result = new Array<int>();
+ for (const value of values) { result.add(value); }
+ return take! result;
+}
+// Tombstones retain their slots for reuse, with a hard bound.
+fnc apply(borrow! mut Array<int> edges, int operation) -> int {
+ val int edge = magnitude(operation);
+ let int free = -1;
+ let int pos = 0;
+ while pos < edges.size do
+  val int current = edges.get(pos);
+  if current == edge do
+   if operation < 0 do
+    edges.set(pos, 0);
+    return 1;
+   fi
+   return 0;
+  fi
+  if current == 0 && free < 0 do set free <- pos; fi
+  set pos <- pos + 1;
+ done
+ if operation < 0 do return 0; fi
+ if free >= 0 do
+  edges.set(free, edge);
+ else
+  if edges.size >= 2000 do throw! new Error("edge budget exhausted"); fi
+  edges.add(edge);
+ fi
+ return 1;
+}
+fnc compact(borrow! Array<int> edges) -> Array<int> {
+ val mut Array<int> result = new Array<int>();
+ for (const edge of edges) {
+  if edge > 0 do result.add(edge); fi
+ }
+ return take! result;
+}
+// Independent backwards log scan: the last operation for each edge wins.
+fnc batch(borrow! Array<int> prefix) -> Array<int> {
+ val mut Array<int> seen = new Array<int>();
+ val mut Array<int> result = new Array<int>();
+ let int pos = prefix.size;
+ while pos > 0 do
+  set pos <- pos - 1;
+  val int operation = prefix.get(pos);
+  val int edge = magnitude(operation);
+  if !contains(borrow! seen, edge) do
+   seen.add(edge);
+   if operation > 0 do result.add(edge); fi
+  fi
+ done
+ return take! result;
+}
+fnc degree(borrow! Array<int> edges, int vertex) -> int {
+ let int result = 0;
+ for (const edge of edges) {
+  if edge > 0 && source(edge) == vertex do set result <- result + 1; fi
+ }
+ return result;
+}
+fnc reachable(borrow! Array<int> edges, int root, int hops) -> Array<int> {
+ val mut Array<int> visited = new Array<int>();
+ visited.add(root);
+ let int start = 0;
+ let int stop = 1;
+ let int hop = 0;
+ while hop < hops && start < stop do
+  let int pos = start;
+  while pos < stop do
+   val int vertex = visited.get(pos);
+   for (const edge of edges) {
+    if edge > 0 && source(edge) == vertex do
+     val int dst = target(edge);
+     if !contains(borrow! visited, dst) do visited.add(dst); fi
     fi
-  });
-  val sent = await feeder;
-
-  ^ match<Result<int, string>> (stop, first_divergence) over
-    on (io.SinkStop.Completed, None) when checkpoints gte 1 -> Ok(checkpoints),
-    on (io.SinkStop.Completed, None) -> Err("pipeline produced no checkpoints (sent ${sent})"),
-    on (io.SinkStop.Completed, Some(bad)) -> Err("divergence at r=${bad.revision.value}: ${bad.divergence}"),
-    on (io.SinkStop.Stalled(after), _) -> Err("pipeline stalled for ${after}"),
-    on (io.SinkStop.Cancelled, _) -> Err("cancelled")
-  end;
+   }
+   set pos <- pos + 1;
+  done
+  set start <- stop;
+  set stop <- visited.size;
+  set hop <- hop + 1;
+ done
+ return take! visited;
+}
+fnc same(borrow! Array<int> left, borrow! Array<int> right) -> bool {
+ if left.size != right.size do return false; fi
+ for (const value of left) {
+  if !contains(borrow! right, value) do return false; fi
+ }
+ return true;
+}
+fnc verify(borrow! Array<int> prefix, borrow! Array<int> edges) -> int {
+ val expected = batch(borrow! prefix);
+ if !same(borrow! expected, borrow! edges) do throw! new Error("checkpoint edge divergence"); fi
+ let int vertex = 0;
+ while vertex < 50 do
+  if degree(borrow! expected, vertex) != degree(borrow! edges, vertex) do
+   throw! new Error("checkpoint degree divergence");
+  fi
+  val a = reachable(borrow! edges, vertex, 3);
+  val b = reachable(borrow! expected, vertex, 3);
+  if !same(borrow! a, borrow! b) do throw! new Error("checkpoint reachability divergence"); fi
+  set vertex <- vertex + 1;
+ done
+ return expected.size;
 }
 
+define serial actor EdgeLog receives Update | Snapshot sends int | Array<int> as
+ state { let Array<int> prefix; let int watermark; }
+ init() using state.write {
+  val prefix = new Array<int>();
+  self.handle_state(critical-write |s| -> {
+   set s.prefix <- take! prefix;
+   set s.watermark <- 0;
+  });
+ }
+ receive(ActorMail<Update | Snapshot> mail): void using state.read, state.write {
+  do match<void> mail.value over
+   is Update as request -> {
+    val int admitted = self.handle_state(critical-write |s| -> {
+     if request.revision <= s.watermark do return 0; fi
+     if request.revision != s.watermark + 1 || s.prefix.size >= 2000 do
+      throw! new Error("invalid revision or log budget");
+     fi
+     s.prefix.add(request.edge);
+     set s.watermark <- request.revision;
+     return 1;
+    });
+    mail.respond_with(admitted).unwrap();
+   }
+   is Snapshot as request -> {
+    val prefix = self.handle_state(critical-read |s| -> {
+     if s.watermark != request.revision do throw! new Error("prefix fence"); fi
+     return clone_values(borrow! s.prefix);
+    });
+    mail.respond_with(take! prefix).unwrap();
+   }
+  end;
+ }
+end
+define serial actor ShardRouter receives Update sends int as
+ receive(ActorMail<Update> mail): void {
+  mail.respond_with(source(mail.value.edge) % 4).unwrap();
+ }
+end
+define serial actor VertexShard receives Update | Snapshot sends int | Array<int> as
+ state { let Array<int> edges; let int shard; }
+ init(int shard) using state.write {
+  val edges = new Array<int>();
+  self.handle_state(critical-write |s| -> {
+   set s.edges <- take! edges;
+   set s.shard <- shard;
+  });
+ }
+ receive(ActorMail<Update | Snapshot> mail): void using state.read, state.write {
+  do match<void> mail.value over
+   is Update as request -> {
+    val int affected = self.handle_state(critical-write |s| -> {
+     if source(request.edge) % 4 != s.shard do throw! new Error("misrouted edge"); fi
+     return apply(borrow! mut s.edges, request.edge);
+    });
+    mail.respond_with(affected).unwrap();
+   }
+   is Snapshot as request -> {
+    val edges = self.handle_state(critical-read |s| -> compact(borrow! s.edges));
+    mail.respond_with(take! edges).unwrap();
+   }
+  end;
+ }
+end
+define serial actor Checkpointer receives Compare sends int as
+ receive(ActorMail<Compare> mail): void {
+  val int count = verify(borrow! mail.value.prefix, borrow! mail.value.edges);
+  mail.respond_with(count).unwrap();
+ }
+end
+
+// Full returns the exact owner, and the blocking retry transfers it once.
+susp fnc push(Channel<Item> channel, take! Item item) -> int {
+ val outcome = try writech channel, take! item;
+ do match<void> outcome over
+  on Accepted -> { return 0; },
+  on Full(recovered) -> {
+   writech channel, take! recovered;
+   return 1;
+  },
+  on Closed(recovered) -> { throw! new Error("channel closed"); }
+ end;
+ return 0;
+}
+susp fnc log_stage(ActorRef<EdgeLog> log, Channel<Item> input, Channel<Item> route) -> int {
+ let int blocked = 0;
+ while true do
+  val item = readch input;
+  if item.kind == 0 do
+   val result = await log.request(new Update(item.revision, item.edge));
+   if result.unwrap() == 1 do
+    set blocked <- blocked + await push(route, take! item);
+   fi
+  else
+   val int kind = item.kind;
+   set blocked <- blocked + await push(route, take! item);
+   if kind == 2 do return blocked; fi
+  fi
+ done
+ return blocked;
+}
+susp fnc route_stage(ActorRef<ShardRouter> router, Channel<Item> input, Channel<Item> a, Channel<Item> b, Channel<Item> c, Channel<Item> d) -> int {
+ let int blocked = 0;
+ while true do
+  val item = readch input;
+  if item.kind == 0 do
+   val result = await router.request(new Update(item.revision, item.edge));
+   val int shard = result.unwrap();
+   if shard == 0 do
+    set blocked <- blocked + await push(a, take! item);
+   elif shard == 1 do
+    set blocked <- blocked + await push(b, take! item);
+   elif shard == 2 do
+    set blocked <- blocked + await push(c, take! item);
+   else
+    set blocked <- blocked + await push(d, take! item);
+   fi
+  else
+   val int kind = item.kind;
+   val int rev = item.revision;
+   set blocked <- blocked + await push(a, new Item(kind, rev, 0));
+   set blocked <- blocked + await push(b, new Item(kind, rev, 0));
+   set blocked <- blocked + await push(c, new Item(kind, rev, 0));
+   set blocked <- blocked + await push(d, new Item(kind, rev, 0));
+   if kind == 2 do return blocked; fi
+  fi
+ done
+ return blocked;
+}
+susp fnc shard_stage(ActorRef<VertexShard> shard, Channel<Item> input, Channel<ShardEvent> output) -> int {
+ let int received = 0;
+ let int affected = 0;
+ while true do
+  val item = readch input;
+  if item.kind == 0 do
+   val result = await shard.request(new Update(item.revision, item.edge));
+   set affected <- affected + result.unwrap();
+   set received <- received + 1;
+  elif item.kind == 1 do
+   val response = await shard.request(new Snapshot(item.revision));
+   val edges = (take! response).unwrap();
+   writech output, new ShardEvent(item.revision, affected, take! edges);
+  else
+   return received;
+  fi
+ done
+ return received;
+}
+susp fnc checkpoint_stage(ActorRef<EdgeLog> log, ActorRef<Checkpointer> checker, Channel<ShardEvent> input, Channel<int> ack, int checkpoints) -> int {
+ let int done_count = 0;
+ while done_count < checkpoints do
+  val mut Array<int> combined = new Array<int>();
+  let int revision = 0;
+  let int affected = 0;
+  let int count = 0;
+  while count < 4 do
+   val event = readch input;
+   if count == 0 do set revision <- event.revision; fi
+   if event.revision != revision do throw! new Error("mixed checkpoint revisions"); fi
+   set affected <- affected + event.affected;
+   for (const edge of event.edges) { combined.add(edge); }
+   set count <- count + 1;
+  done
+  val response = await log.request(new Snapshot(revision));
+  val prefix = (take! response).unwrap();
+  val result = await checker.request(new Compare(revision, take! prefix, take! combined));
+  val int retained = result.unwrap();
+  report("actor", revision, retained, affected);
+  writech ack, revision;
+  set done_count <- done_count + 1;
+ done
+ return done_count;
+}
+
+fnc number(int value) -> String {
+ val mut Array<int> digits = new Array<int>();
+ let int remaining = value;
+ if remaining == 0 do digits.add(48); fi
+ while remaining > 0 do
+  digits.add(48 + remaining % 10);
+  set remaining <- remaining / 10;
+ done
+ val mut Array<int> ordered = new Array<int>();
+ let int pos = digits.size;
+ while pos > 0 do
+  set pos <- pos - 1;
+  ordered.add(digits.get(pos));
+ done
+ return String.from_codepoints(borrow! ordered).unwrap();
+}
+fnc report(String lane, int revision, int retained, int affected): void {
+ stdio.out.write_line(lane + " " + number(revision) + " " + number(retained) + " " + number(affected));
+}
+fnc pure(borrow! Array<int> deliveries, int every) -> int {
+ val mut Array<int> prefix = new Array<int>();
+ val mut Array<int> adjacency = new Array<int>();
+ let int watermark = 0;
+ let int affected = 0;
+ let int pos = 0;
+ while pos < deliveries.size do
+  val int revision = deliveries.get(pos);
+  val int operation = deliveries.get(pos + 1);
+  if revision > watermark do
+   if revision != watermark + 1 do throw! new Error("nonmonotonic revision"); fi
+   set watermark <- revision;
+   prefix.add(operation);
+   set affected <- affected + apply(borrow! mut adjacency, operation);
+   if revision % every == 0 do
+    val snapshot = compact(borrow! adjacency);
+    val int retained = verify(borrow! prefix, borrow! snapshot);
+    report("pure", revision, retained, affected);
+   fi
+  fi
+  set pos <- pos + 2;
+ done
+ return watermark;
+}
+susp fnc pipeline(borrow! Array<int> deliveries, int every, int checkpoints) -> int {
+ val log = await spawn EdgeLog();
+ val router = await spawn ShardRouter();
+ val s0 = await spawn VertexShard(0);
+ val s1 = await spawn VertexShard(1);
+ val s2 = await spawn VertexShard(2);
+ val s3 = await spawn VertexShard(3);
+ val checker = await spawn Checkpointer();
+ val Channel<Item> ingress = Channel<Item>.bounded(2);
+ val Channel<Item> route = Channel<Item>.bounded(2);
+ val Channel<Item> a = Channel<Item>.bounded(2);
+ val Channel<Item> b = Channel<Item>.bounded(2);
+ val Channel<Item> c = Channel<Item>.bounded(2);
+ val Channel<Item> d = Channel<Item>.bounded(2);
+ val Channel<ShardEvent> events = Channel<ShardEvent>.bounded(2);
+ val Channel<int> ack = Channel<int>.bounded(1);
+ val logging = task<int> { return await log_stage(log, ingress, route); };
+ val routing = task<int> { return await route_stage(router, route, a, b, c, d); };
+ val sharding0 = task<int> { return await shard_stage(s0, a, events); };
+ val sharding1 = task<int> { return await shard_stage(s1, b, events); };
+ val sharding2 = task<int> { return await shard_stage(s2, c, events); };
+ val sharding3 = task<int> { return await shard_stage(s3, d, events); };
+ val checking = task<int> { return await checkpoint_stage(log, checker, events, ack, checkpoints); };
+ let int blocked = 0;
+ let int watermark = 0;
+ let int pos = 0;
+ while pos < deliveries.size do
+  val int revision = deliveries.get(pos);
+  val int edge = deliveries.get(pos + 1);
+  set blocked <- blocked + await push(ingress, new Item(0, revision, edge));
+  if revision > watermark do
+   set watermark <- revision;
+   if revision % every == 0 do
+    set blocked <- blocked + await push(ingress, new Item(1, revision, 0));
+    val int acknowledged = readch ack;
+    if acknowledged != revision do throw! new Error("checkpoint acknowledgment"); fi
+   fi
+  fi
+  set pos <- pos + 2;
+ done
+ set blocked <- blocked + await push(ingress, new Item(2, watermark, 0));
+ set blocked <- blocked + await logging;
+ set blocked <- blocked + await routing;
+ val int count0 = await sharding0;
+ val int count1 = await sharding1;
+ val int count2 = await sharding2;
+ val int count3 = await sharding3;
+ val int count = count0 + count1 + count2 + count3;
+ val int checked = await checking;
+ if count != watermark || checked != checkpoints do throw! new Error("pipeline accounting"); fi
+ if ingress.depth != 0 || route.depth != 0 || a.depth != 0 || b.depth != 0 || c.depth != 0 || d.depth != 0 || events.depth != 0 || ack.depth != 0 do
+  throw! new Error("undrained channel");
+ fi
+ ingress.close(); route.close(); a.close(); b.close(); c.close(); d.close(); events.close(); ack.close();
+ stop! log; stop! router; stop! s0; stop! s1; stop! s2; stop! s3; stop! checker;
+ await log.get_done();
+ await router.get_done();
+ await s0.get_done();
+ await s1.get_done();
+ await s2.get_done();
+ await s3.get_done();
+ await checker.get_done();
+ report("ledger", deliveries.size / 2, count, blocked);
+ return count;
+}
+fnc fixture() -> Array<int> {
+ val mut Array<int> log = new Array<int>();
+ log.add(1); log.add(key(1, 2));
+ log.add(2); log.add(key(1, 3));
+ log.add(3); log.add(key(2, 3));
+ log.add(1); log.add(key(1, 2));
+ log.add(4); log.add(key(3, 3));
+ log.add(5); log.add(0 - key(1, 3));
+ log.add(6); log.add(key(1, 3));
+ return take! log;
+}
+fnc seeded() -> Array<int> {
+ val mut Array<int> log = new Array<int>();
+ val mut Array<int> fresh = new Array<int>();
+ let int state = 20261223;
+ let int revision = 0;
+ while revision < 1000 do
+  let bool replay = false;
+  if revision > 0 do
+   set state <- (state * 1103515245 + 12345) % 2147483647;
+   set replay <- state % 10 == 0;
+  fi
+  if replay do
+   set state <- (state * 1103515245 + 12345) % 2147483647;
+   val int old = state % revision;
+   log.add(old + 1);
+   log.add(fresh.get(old));
+  else
+   set revision <- revision + 1;
+   set state <- (state * 1103515245 + 12345) % 2147483647;
+   val int src = state % 50;
+   set state <- (state * 1103515245 + 12345) % 2147483647;
+   val int dst = state % 50;
+   set state <- (state * 1103515245 + 12345) % 2147483647;
+   let int operation = key(src, dst);
+   if state % 4 == 0 do set operation <- 0 - operation; fi
+   fresh.add(operation);
+   log.add(revision);
+   log.add(operation);
+  fi
+ done
+ return take! log;
+}
 pub susp fnc main() -> int {
-  val log = demo_log();
-  using telemetry.span("streaming-graph.demo") as mut @span {
-    // 1. Pure lane.
-    val final_snapshot = match<g.GraphSnapshot> check_pure(log) over
-      on Ok(snapshot) -> snapshot,
-      on Err(divergence) -> {
-        stdio.err << "pure lane diverged: ${divergence}";
-        ^ 1;
-      }
-    end;
-    val v1 = g.VertexId(1);
-    unless final_snapshot.degree(v1) eq 2 and final_snapshot.live_edges() eq 4 {
-      stdio.err << "expected degree(1) == 2 and 4 live edges";
-      ^ 1;
-    }
-
-    // Bounded reachability over LIVE edges, incremental vs batch.
-    val at = oracle.head_revision(log);
-    unless g.reach_within(final_snapshot, v1, 2) eq oracle.reach_within(log, at, v1, 2) {
-      stdio.err << "reachability mismatch";
-      ^ 1;
-    }
-
-    // 2. Actor lane.
-    val outcome = trap! await check_pipeline(log);
-    ^ match<int> outcome over
-      on Ok(Ok(count)) -> {
-        span.set_attribute("graph.checkpoints", count);
-        stdio.out << "streaming-graph: incremental == oracle at ${count} checkpoints, revision ${at.value}";
-        ^ 0
-      },
-      on Ok(Err(reason)) -> { stdio.err << "actor lane: ${reason}"; 1 },
-      on Err(error) -> { stdio.err << "actor lane failed: ${error.message}"; 1 }
-    end;
-  }
+ val small = fixture();
+ if pure(borrow! small, 1) != 6 do return 1; fi
+ if await pipeline(borrow! small, 2, 3) != 6 do return 1; fi
+ val workload = seeded();
+ if pure(borrow! workload, 100) != 1000 do return 1; fi
+ if await pipeline(borrow! workload, 100, 10) != 1000 do return 1; fi
+ return 0;
 }
