@@ -309,7 +309,7 @@ susp fnc checkpoint_stage(ActorRef<EdgeLog> log, ActorRef<Checkpointer> checker,
   val prefix = (take! response).unwrap();
   val result = await checker.request(new Compare(revision, take! prefix, take! combined));
   val int retained = result.unwrap();
-  report("actor", revision, retained, affected);
+  await report("actor", revision, retained, affected);
   writech ack, revision;
   set done_count <- done_count + 1;
  done
@@ -332,10 +332,10 @@ fnc number(int value) -> String {
  done
  return String.from_codepoints(borrow! ordered).unwrap();
 }
-fnc report(String lane, int revision, int retained, int affected): void {
+susp fnc report(String lane, int revision, int retained, int affected): void {
  stdio.out.write_line(lane + " " + number(revision) + " " + number(retained) + " " + number(affected));
 }
-fnc pure(borrow! Array<int> deliveries, int every) -> int {
+susp fnc pure(borrow! Array<int> deliveries, int every) -> int {
  val mut Array<int> prefix = new Array<int>();
  val mut Array<int> adjacency = new Array<int>();
  let int watermark = 0;
@@ -352,7 +352,7 @@ fnc pure(borrow! Array<int> deliveries, int every) -> int {
    if rem(revision, every) == 0 do
     val snapshot = compact(borrow! adjacency);
     val int retained = verify(borrow! prefix, borrow! snapshot);
-    report("pure", revision, retained, affected);
+    await report("pure", revision, retained, affected);
    fi
   fi
   set pos <- pos + 2;
@@ -421,7 +421,7 @@ susp fnc pipeline(borrow! Array<int> deliveries, int every, int checkpoints) -> 
  await s2.get_done();
  await s3.get_done();
  await checker.get_done();
- report("ledger", deliveries.size / 2, count, blocked);
+ await report("ledger", deliveries.size / 2, count, blocked);
  return count;
 }
 fnc fixture() -> Array<int> {
@@ -469,10 +469,10 @@ fnc seeded() -> Array<int> {
 }
 pub susp fnc main() -> int {
  val small = fixture();
- if pure(borrow! small, 1) != 6 do return 1; fi
+ if await pure(borrow! small, 1) != 6 do return 1; fi
  if await pipeline(borrow! small, 2, 3) != 6 do return 1; fi
  val workload = seeded();
- if pure(borrow! workload, 100) != 1000 do return 1; fi
+ if await pure(borrow! workload, 100) != 1000 do return 1; fi
  if await pipeline(borrow! workload, 100, 10) != 1000 do return 1; fi
  return 0;
 }
