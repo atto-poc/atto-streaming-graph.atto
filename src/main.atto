@@ -156,20 +156,23 @@ define serial actor EdgeLog receives Update | Snapshot sends int | Array<int> as
  receive(ActorMail<Update | Snapshot> mail): void using state.read, state.write {
   do match<void> mail.value over
    is Update as request -> {
+    val int revision = request.revision;
+    val int edge = request.edge;
     val int admitted = self.handle_state(critical-write |s| -> {
-     if request.revision <= s.watermark do return 0; fi
-     if request.revision != s.watermark + 1 || s.prefix.size >= 2000 do
+     if revision <= s.watermark do return 0; fi
+     if revision != s.watermark + 1 || s.prefix.size >= 2000 do
       throw! new Error("invalid revision or log budget");
      fi
-     s.prefix.add(request.edge);
-     set s.watermark <- request.revision;
+     s.prefix.add(edge);
+     set s.watermark <- revision;
      return 1;
     });
     mail.respond_with(admitted).unwrap();
    }
    is Snapshot as request -> {
+    val int revision = request.revision;
     val prefix = self.handle_state(critical-read |s| -> {
-     if s.watermark != request.revision do throw! new Error("prefix fence"); fi
+     if s.watermark != revision do throw! new Error("prefix fence"); fi
      return clone_values(borrow! s.prefix);
     });
     mail.respond_with(take! prefix).unwrap();
@@ -194,9 +197,10 @@ define serial actor VertexShard receives Update | Snapshot sends int | Array<int
  receive(ActorMail<Update | Snapshot> mail): void using state.read, state.write {
   do match<void> mail.value over
    is Update as request -> {
+    val int edge = request.edge;
     val int affected = self.handle_state(critical-write |s| -> {
-     if rem(source(request.edge), 4) != s.shard do throw! new Error("misrouted edge"); fi
-     return apply(borrow! mut s.edges, request.edge);
+     if rem(source(edge), 4) != s.shard do throw! new Error("misrouted edge"); fi
+     return apply(borrow! mut s.edges, edge);
     });
     mail.respond_with(affected).unwrap();
    }
