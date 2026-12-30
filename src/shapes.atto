@@ -83,12 +83,14 @@ pub fnc push(rebind Window window, CheckpointSummary next) -> Window {
   ^ window;
 }
 
-// The newest summary is borrowed from the window; `lt!` states that the
-// result lives no longer than the window it came from
-// (spec/27-inferred-lifetimes.md).
+// The list belongs to the window. Name its lifetime in the signature
+// (spec/27-inferred-lifetimes.md) without assuming last() returns a view.
+fnc window_items<lt! a>(Borrow<Window, lt=a> window) -> Borrow<List<CheckpointSummary>, lt=a> {
+  ^ window.items;
+}
+
 pub fnc newest(Window window) -> Option<CheckpointSummary> {
-  lt!(window, result);
-  ^ window.items.last();
+  ^ window_items(window).last();
 }
 
 // Pinned scratch space for the tile builder: it must not move while a
