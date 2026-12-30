@@ -24,7 +24,7 @@ pub fnc main() -> int {
   val bool complete = left >= pending.revision && caught_up >= pending.revision;
   val before = visible_at(ready, pending, previous).edges;
   val after = visible_at(complete, pending, previous).edges;
-  if before != previous.edges do return 1; fi
-  if after != pending.edges do return 2; fi
+  if before neq previous.edges do return 1; fi
+  if after neq pending.edges do return 2; fi
   return after - before;
 }
