@@ -20,8 +20,8 @@ pub fnc main() -> int {
   val left = 20;
   val lagging = 10;
   val caught_up = 20;
-  val ready = left >= pending.revision && lagging >= pending.revision;
-  val complete = left >= pending.revision && caught_up >= pending.revision;
+  val bool ready = left >= pending.revision && lagging >= pending.revision;
+  val bool complete = left >= pending.revision && caught_up >= pending.revision;
   val before = visible_at(ready, pending, previous).edges;
   val after = visible_at(complete, pending, previous).edges;
   if before != previous.edges do return 1; fi
