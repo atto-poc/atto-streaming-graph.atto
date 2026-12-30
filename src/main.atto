@@ -159,13 +159,16 @@ define serial actor EdgeLog receives Update | Snapshot sends int | Array<int> as
     val int revision = request.revision;
     val int edge = request.edge;
     val int admitted = self.handle_state(critical-write |s| -> {
-     if revision <= s.watermark do return 0; fi
-     if revision != s.watermark + 1 || s.prefix.size >= 2000 do
-      throw! new Error("invalid revision or log budget");
+     let int admitted = 0;
+     if revision > s.watermark do
+      if revision != s.watermark + 1 || s.prefix.size >= 2000 do
+       throw! new Error("invalid revision or log budget");
+      fi
+      s.prefix.add(edge);
+      set s.watermark <- revision;
+      set admitted <- 1;
      fi
-     s.prefix.add(edge);
-     set s.watermark <- revision;
-     return 1;
+     return admitted;
     });
     mail.respond_with(admitted).unwrap();
    }
