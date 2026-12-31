@@ -131,7 +131,7 @@ pub susp fnc drain(
   susp fnc(op.Checkpoint) -> void on_checkpoint
 ) -> SinkStop {
   loop {
-    val Option<SinkStop> stop = await select<Option<SinkStop>> {
+    val Option<SinkStop> sink_stop = await select<Option<SinkStop>> {
       once cancel >> val _ -> Some(SinkStop.Cancelled);
       case sink >> val next -> match<Option<SinkStop>> next over
         on Some(checkpoint) -> { await on_checkpoint(checkpoint); None },
@@ -139,7 +139,7 @@ pub susp fnc drain(
       end;
       case time.after(stall_after) >> val _ -> Some(SinkStop.Stalled(stall_after));
     };
-    if stop.is_some() do ^ stop.unwrap(); fi
+    if sink_stop.is_some() do ^ sink_stop.unwrap(); fi
   }
 }
 
