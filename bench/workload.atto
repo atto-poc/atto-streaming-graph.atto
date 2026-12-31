@@ -28,7 +28,7 @@ define pub const CHECKPOINT_EVERY: int = 100;
 define class Lcg as
   private i64 state = 20261223;
   pub fnc next() -> i64 {
-    self.state = (self.state * 1103515245 + 12345) % 2147483647;
+    set self.state <- (self.state * 1103515245 + 12345) % 2147483647;
     ^ self.state;
   }
   pub fnc below(i64 bound) -> i64 :: self.next() % bound end

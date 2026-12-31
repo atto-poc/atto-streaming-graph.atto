@@ -52,7 +52,7 @@ define pub struct Checkpoint as
 end
 
 define pub class LogPrefix implements actors.UnaryRequest<(List<g.EdgeUpdate>, int)> as
-  const g.Revision at;
+  val g.Revision at;
 end
 
 // --- EdgeLog: ingestion + global dedupe -------------------------------------------------
@@ -86,11 +86,11 @@ define pub serial actor EdgeLog receives GraphItem | LogPrefix emits GraphItem a
       on GraphItem.Update(update) -> {
         val fresh = self.handle_state(critical-write |mut s| -> {
           if s.high_water.covers(update.revision) do
-            s.duplicates += 1;
+            set s.duplicates += 1;
             false
           else
             guard s.log.length lt MAX_RETAINED_LOG { raise! new LogFull(MAX_RETAINED_LOG); }
-            s.high_water = update.revision;
+            set s.high_water <- update.revision;
             s.log.push(update);
             ^ true
           fi
@@ -103,7 +103,8 @@ define pub serial actor EdgeLog receives GraphItem | LogPrefix emits GraphItem a
 end
 
 define pub class LogFull extends Error as
-  constructor(int limit) { super("edge log retention limit ${limit} reached"); }
+  pub final int limit;                 // the retention limit that was reached
+  constructor(int limit) { set self.limit <- limit; }
 end
 
 // --- ShardRouter ------------------------------------------------------------------------------
@@ -119,7 +120,7 @@ define pub actor ShardRouter receives GraphItem as
 
   on_start() -> void using state.write {
     val startup = self.take_init();
-    self.handle_state(critical-write |mut s| -> { s.shards = startup.shards; });
+    self.handle_state(critical-write |mut s| -> { set s.shards <- startup.shards; });
   }
 
   receive(ActorMail<GraphItem> mail) -> void using state.read {
@@ -152,7 +153,7 @@ define pub serial actor VertexShard receives GraphItem emits ShardEvent as
 
   on_start() -> void using state.write {
     val startup = self.take_init();
-    self.handle_state(critical-write |mut s| -> { s.shard_id = startup.shard_id; });
+    self.handle_state(critical-write |mut s| -> { set s.shard_id <- startup.shard_id; });
   }
 
   receive(ActorMail<GraphItem> mail) -> void using state.write {
@@ -192,8 +193,8 @@ define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
   on_start() -> void using state.write {
     val startup = self.take_init();
     self.handle_state(critical-write |mut s| -> {
-      s.shards = startup.shards;
-      s.log = startup.log;
+      set s.shards <- startup.shards;
+      set s.log <- startup.log;
     });
   }
 
@@ -209,7 +210,7 @@ define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
           if parts.length eq s.shards do
             val taken = s.pending.remove(snapshot.revision.value).unwrap();
             val touched = s.affected.length;
-            s.affected = Set.empty();
+            set s.affected <- Set.empty();
             ^ Some((taken, touched, s.log))
           else
             None
@@ -238,7 +239,7 @@ define pub serial actor Checkpointer receives ShardEvent emits Checkpoint as
         end
       }
       on ShardEvent.Drained(_) -> {
-        val all_drained = self.handle_state(critical-write |mut s| -> { s.drained += 1; s.drained eq s.shards });
+        val all_drained = self.handle_state(critical-write |mut s| -> { set s.drained += 1; s.drained eq s.shards });
         // Every barrier precedes End in each shard's stream and this actor is
         // serial, so the final checkpoint was emitted before we get here.
         // Terminating completes the pipe, which closes the sink.
@@ -251,7 +252,7 @@ end
 // --- supervisor ---------------------------------------------------------------------------------
 
 define pub class Start implements actors.UnaryRequest<ActorRef<EdgeLog>> as
-  const Channel<Checkpoint> sink;
+  val Channel<Checkpoint> sink;
 end
 
 define pub supervisor GraphPipeline receives Start as
@@ -267,8 +268,8 @@ define pub supervisor GraphPipeline receives Start as
         resources { mailbox_capacity = 64; }
       });
     done
-    val router = await spawn ShardRouter() with { init { :shards } };
-    val checkpointer = await spawn Checkpointer() with { init { shards = SHARDS; :log } };
+    val router = await spawn ShardRouter() with { init { :shards; } };
+    val checkpointer = await spawn Checkpointer() with { init { shards = SHARDS; :log; } };
 
     // Linear part of the graph, then fan-in, then a mixed endpoint into the sink.
     log pipe router;

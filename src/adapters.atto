@@ -33,10 +33,10 @@ define pub class BackpressureLedger as
   private int consumer_parks = 0;
   private int high_watermark = 0;
 
-  pub fnc note_producer_park() -> void { self.producer_parks += 1; }
-  pub fnc note_consumer_park() -> void { self.consumer_parks += 1; }
+  pub fnc note_producer_park() -> void { set self.producer_parks += 1; }
+  pub fnc note_consumer_park() -> void { set self.consumer_parks += 1; }
   pub fnc note_depth(int depth) -> void {
-    if depth gt self.high_watermark do self.high_watermark = depth; fi
+    if depth gt self.high_watermark do set self.high_watermark <- depth; fi
   }
   pub fnc producer_parks() -> int :: self.producer_parks end
   pub fnc consumer_parks() -> int :: self.consumer_parks end
@@ -47,17 +47,17 @@ end
 define pub class DeadlineBudget as
   private int budget;
   private int spent = 0;
-  constructor(int budget) { self.budget = budget; }
+  constructor(int budget) { set self.budget <- budget; }
   constructor() { self(10); }                   // arity overload, spec/27 §1
 
   pub fnc charge(int amount) -> bool
     requires amount gte 0;
   ::
-    self.spent += amount;
+    set self.spent += amount;
     ^ self.spent lte self.budget;
   end
   pub fnc missed() -> bool :: self.spent gt self.budget end
-  pub fnc reset() -> void { self.spent = 0; }
+  pub fnc reset() -> void { set self.spent <- 0; }
 end
 
 // --- source -------------------------------------------------------------------------------

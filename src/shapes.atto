@@ -21,7 +21,9 @@ define pub struct Tile<const usize W> as
 end
 
 pub fnc tile_of<const usize W>(g.GraphSnapshot graph, i64 origin) -> Tile<W> {
-  let mut bits = Array<bool, W * W>.filled(false);
+  // The length comes from the declared type; the spec defines const
+  // expressions as type arguments, not as expression-position ones.
+  let mut Array<bool, W * W> bits = Array.filled(false);
   for edge in graph.edges do
     val row = edge.src.value - origin;
     val col = edge.dst.value - origin;
@@ -96,6 +98,7 @@ pub fnc newest(Window window) -> Option<CheckpointSummary> {
 // Pinned scratch space for the tile builder: it must not move while a
 // vectorised scan holds raw positions into it.
 pub fnc scratch_tile() -> Tile<8> {
-  val tile = Tile<8>(bits: Array<bool, 64>.filled(false));
+  val Array<bool, 64> bits = Array.filled(false);
+  val Tile<8> tile = Tile(:bits);
   ^ pin! tile;
 }
