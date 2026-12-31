@@ -34,8 +34,8 @@ define pub value class Edge as
   pub final VertexId dst;
 
   constructor(VertexId src, VertexId dst) {
-    self.src = src;
-    self.dst = dst;
+    set self.src <- src;
+    set self.dst <- dst;
   }
 
   // Arity overload (spec/27 §1): raw i64 convenience, checked conversion.
@@ -111,7 +111,7 @@ define pub class Adjacency as
     guard !self.watermark.covers(update.revision) {
       return ApplyOutcome.Replay(update.revision);
     }
-    self.watermark = update.revision;
+    set self.watermark <- update.revision;
     val src = update.edge.src;
     val targets = self.out.get_or_insert(src, || -> Set.empty());
     val changed = match<bool> update.op over
@@ -121,7 +121,7 @@ define pub class Adjacency as
     unless changed {
       return ApplyOutcome.Unchanged(update.revision);
     }
-    self.live = self.live + (if update.op eq EdgeOp.Insert then 1 else -1 fi);
+    set self.live <- self.live + (if update.op eq EdgeOp.Insert then 1 else -1 fi);
     ^ ApplyOutcome.Changed(DegreeDelta(vertex: src, degree: targets.length, revision: update.revision));
   end
 
