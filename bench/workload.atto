@@ -103,7 +103,7 @@ pub susp fnc main() -> int {
       on Ok(r) -> r,
       on Err(reason) -> { stdio.err << "bench parity failure: ${reason}"; ^ 1; }
     end;
-    unless report.fresh_updates eq UPDATES and report.checkpoints eq UPDATES / CHECKPOINT_EVERY {
+    unless report.fresh_updates eq UPDATES and report.checkpoints eq Integer.div_trunc(UPDATES, CHECKPOINT_EVERY) {
       stdio.err << "workload shape changed: ${report.fresh_updates} fresh, ${report.checkpoints} checkpoints";
       ^ 1;
     }
