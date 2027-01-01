@@ -258,7 +258,10 @@ end
 define pub supervisor GraphPipeline receives Start as
   susp receive(ActorMail<Start> mail) -> void {
     val sink = mail.value.sink;
-    val log = await self.spawn_actor(EdgeLog(), restart: #permanent);
+    // Options on the supervisor's own spawn (decisions/2026-12-31-open-surface-forms.md, Q7).
+    val log = await self.spawn_actor(EdgeLog(), restart: #permanent) with {
+      resources { mailbox_capacity = 256; }
+    };
     // `await` is only legal in a suspending body, so spawn in a loop rather than
     // inside a plain map lambda.
     let mut shards = List<ActorRef<VertexShard>>.empty();
