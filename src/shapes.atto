@@ -66,7 +66,7 @@ end
 // A bundle names Array's formals once: element type and fixed size
 // (language/parametric-bundles-inference-v1.md).
 type SummaryBatch = <type=CheckpointSummary, size=4>;
-type SummaryPair = SummaryBatch with {size=2};
+type SummaryPair = SummaryBatch with <size=2>;
 
 // The two newest summaries as a fixed pair; `make {...}` builds each record
 // from the expected element type.
@@ -81,7 +81,7 @@ pub fnc summary_pair(int revision, int live_edges) -> Array<SummaryPair> {
 pub fnc seeded_batch_size() -> int {
   const Array<infer B from SummaryBatch> seeded = [
     make {revision: 0, live_edges: 0, affected: 0}
-  ] with {size=infer};
+  ] with <size=infer>;
   ^ B.size;
 }
 
